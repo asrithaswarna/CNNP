@@ -1,0 +1,325 @@
+"""Scheduler Evaluation Loop across Classical & DRL Algorithms."""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Dict, Optional
+
+import numpy as np
+
+from uav_opt.agents.dqn import BasePaperDQNAgent
+from uav_opt.agents.ppo import AttentionPPOAgent
+from uav_opt.agents.predictor import ChannelPredictorLSTM, predict_cqi_sequence
+from uav_opt.channel_a2g import ChannelEpisode
+from uav_opt.config import SimConfig
+from uav_opt.inner_base import inner_layer_base
+from uav_opt.inner_c3 import inner_layer_bitrate_aware
+from uav_opt.link import HARQTracker, OLLAController, compute_mcs_and_video_rate
+from uav_opt.metrics import jain_fairness_index
+from uav_opt.tables import CQI_SE_TABLE
+from uav_opt.video import compute_video_quality
+
+
+def evaluate_scheduler(
+    ep: ChannelEpisode,
+    mode: str,
+    cfg: SimConfig,
+    *,
+    dqn_agent: Optional[BasePaperDQNAgent] = None,
+    ppo_agent: Optional[Any] = None,
+    predictor: Optional[Any] = None,
+    bitrates: Optional[np.ndarray] = None,
+    fixed_alpha: float = 1.0,
+) -> Dict[str, Any]:
+    """Evaluate one scheduling algorithm on an identical ChannelEpisode."""
+    T, K, N = ep.cqi_obs.shape
+    bt_grid = cfg.discrete_bitrates() if bitrates is None else bitrates
+
+    R_v_hist = np.zeros((T, K), dtype=float)
+    R_mcs_hist = np.zeros((T, K), dtype=float)
+    Q_t_hist = np.zeros(T, dtype=float)
+    Q_tk_hist = np.zeros((T, K), dtype=float)
+    bw_uav_hist = np.zeros((T, K), dtype=float)
+    waste_hist = np.zeros(T, dtype=float)
+    bler_hist = np.zeros((T, K), dtype=float)
+    x_history = np.zeros((T, K, N), dtype=int)
+    alpha_hist = np.zeros((T, K), dtype=float)
+
+    pred_cqi = (
+        predict_cqi_sequence(predictor, ep, cfg.lstm_history)
+        if (predictor is not None and cfg.use_predictor and mode == "Proposed (C1-C5)")
+        else np.mean(ep.cqi_obs, axis=2)
+    )
+    obs_mean_all = np.mean(ep.cqi_obs, axis=2) / 15.0
+    obs_mean_raw_all = obs_mean_all * 15.0
+    if ppo_agent is not None and hasattr(ppo_agent, "net") and ppo_agent.net.training:
+        ppo_agent.net.eval()
+
+    last_rb_share = np.full(K, 1.0 / K, dtype=float)
+    dqn_alpha_prev = 1.0
+    dqn_reward_prev = 0.0
+    R_v_ref_hist = np.zeros((T, K), dtype=float)
+    win_ref_sum = np.zeros(K, dtype=float)
+    t_sched_total = 0.0
+    win_prev_sum = np.zeros(K, dtype=float)
+    W = cfg.window_size_t0
+
+    use_true_cqi = ep.cqi_true if cfg.scenario == "a2g" else None
+    use_cap = bool(cfg.scenario == "a2g" and cfg.uplink_power_cap)
+    use_eesm = bool(cfg.scenario == "a2g" and cfg.eesm_mcs)
+    olla = (
+        OLLAController(K, target_bler=cfg.olla_target_bler, step_up=cfg.olla_step_up)
+        if (cfg.scenario == "a2g" and cfg.olla_enabled)
+        else None
+    )
+    olla_rng = np.random.default_rng(cfg.master_seed + 99)
+    prev_rv_nom = np.zeros(K, dtype=float)
+    rv_nom_hist = np.zeros((T, K), dtype=float)
+    harq = (
+        HARQTracker(
+            num_uavs=K,
+            max_retx=cfg.harq_max_retx,
+            rtt_ttis=cfg.harq_rtt_ttis,
+            chase_gain=cfg.harq_chase_gain,
+            tti_ms=cfg.tti_duration_ms,
+            seed=cfg.master_seed,
+        )
+        if (cfg.scenario == "a2g" and cfg.harq_enabled)
+        else None
+    )
+
+    for t in range(T):
+        sum_prev_full = win_prev_sum + R_v_hist[t - W] if t >= W else win_prev_sum
+        win_cnt = min(t, W)
+        r_bar_prev = np.full(K, 0.5, dtype=float) if t == 0 else np.maximum(sum_prev_full * (1.0 / win_cnt), cfg.rbar_floor)
+
+        t0 = time.perf_counter()
+
+        olla_off = olla.offsets if olla is not None else None
+
+        if mode == "Best-CQI":
+            weights = np.ones(K, dtype=float)
+            x_tk, _, R_mcs, R_v, bler = inner_layer_base(
+                ep.cqi_obs[t], weights, bt_grid, cfg.rb_bandwidth_mhz,
+                cqi_true_t=use_true_cqi[t] if use_true_cqi is not None else None,
+                bler_steepness=cfg.bler_steepness,
+                uplink_power_cap=use_cap,
+                power_ref_rbs=cfg.power_ref_rbs,
+                eesm_mcs=use_eesm,
+                eesm_beta=cfg.eesm_beta,
+                olla_offsets=olla_off,
+                rbg_size=cfg.rbg_size,
+            )
+            alpha_hist[t] = 0.0
+
+        elif mode in ("Proportional Fair (PF)", "PF", "Best Fixed Alpha"):
+            a_use = 1.0 if mode != "Best Fixed Alpha" else fixed_alpha
+            weights = r_bar_prev ** (-a_use)
+            x_tk, _, R_mcs, R_v, bler = inner_layer_base(
+                ep.cqi_obs[t], weights, bt_grid, cfg.rb_bandwidth_mhz,
+                cqi_true_t=use_true_cqi[t] if use_true_cqi is not None else None,
+                bler_steepness=cfg.bler_steepness,
+                uplink_power_cap=use_cap,
+                power_ref_rbs=cfg.power_ref_rbs,
+                eesm_mcs=use_eesm,
+                eesm_beta=cfg.eesm_beta,
+                olla_offsets=olla_off,
+                rbg_size=cfg.rbg_size,
+            )
+            alpha_hist[t] = a_use
+
+        elif mode in ("Round Robin (RR)", "RR"):
+            x_tk = np.zeros((K, N), dtype=int)
+            for n in range(N):
+                x_tk[(t * N + n) % K, n] = 1
+            r_obs = CQI_SE_TABLE[ep.cqi_obs[t]]
+            r_true = CQI_SE_TABLE[use_true_cqi[t]] if use_true_cqi is not None else None
+            _, R_mcs, R_v, bler = compute_mcs_and_video_rate(
+                x_tk, r_obs, bt_grid, cfg.rb_bandwidth_mhz,
+                r_cqi_true=r_true, bler_steepness=cfg.bler_steepness,
+                uplink_power_cap=use_cap, power_ref_rbs=cfg.power_ref_rbs,
+                eesm_mcs=use_eesm, eesm_beta=cfg.eesm_beta, olla_offsets=olla_off,
+            )
+            alpha_hist[t] = -1.0
+
+        elif mode == "Base Paper (DQN)":
+            if dqn_agent is None:
+                raise ValueError("dqn_agent must be provided for 'Base Paper (DQN)'.")
+            prev_mcs_vec = R_mcs_hist[t - 1] if t > 0 else np.zeros(K, dtype=float)
+            s_dqn = dqn_agent.build_state(dqn_reward_prev, prev_mcs_vec, dqn_alpha_prev)
+            a_idx = dqn_agent.select_action(s_dqn, training=False)
+            alpha_t = float(dqn_agent.alpha_grid[a_idx])
+            dqn_alpha_prev = alpha_t
+            alpha_hist[t] = alpha_t
+            weights = r_bar_prev ** (-alpha_t)
+            x_tk, _, R_mcs, R_v, bler = inner_layer_base(
+                ep.cqi_obs[t], weights, bt_grid, cfg.rb_bandwidth_mhz,
+                cqi_true_t=use_true_cqi[t] if use_true_cqi is not None else None,
+                bler_steepness=cfg.bler_steepness,
+                uplink_power_cap=use_cap,
+                power_ref_rbs=cfg.power_ref_rbs,
+                eesm_mcs=use_eesm,
+                eesm_beta=cfg.eesm_beta,
+                olla_offsets=olla_off,
+                rbg_size=cfg.rbg_size,
+            )
+            # Track shadow PF (alpha0 = 1) reward R_t = Q_t - Q_t^o for exact Eq. (22) state
+            r_bar_ref = np.full(K, 0.5, dtype=float) if t == 0 else np.maximum(
+                (win_ref_sum + R_v_ref_hist[t - W] if t >= W else win_ref_sum) * (1.0 / win_cnt),
+                cfg.rbar_floor,
+            )
+            _, _, _, R_v_ref, _ = inner_layer_base(
+                ep.cqi_obs[t], r_bar_ref ** (-1.0), bt_grid, cfg.rb_bandwidth_mhz,
+                cqi_true_t=use_true_cqi[t] if use_true_cqi is not None else None,
+                bler_steepness=cfg.bler_steepness,
+                uplink_power_cap=use_cap,
+                power_ref_rbs=cfg.power_ref_rbs,
+                eesm_mcs=use_eesm,
+                eesm_beta=cfg.eesm_beta,
+                olla_offsets=olla_off,
+                rbg_size=cfg.rbg_size,
+            )
+            R_v_ref_hist[t] = R_v_ref
+            win_ref_sum = win_ref_sum + R_v_ref - (R_v_ref_hist[t - (W - 1)] if W > 1 and t >= W - 1 else 0.0)
+            R_v_hist[t] = R_v
+            _, Q_curr_tmp, _ = compute_video_quality(R_v_hist, t, W, ep.theta_k, ep.beta_k)
+            _, Q_ref_tmp, _ = compute_video_quality(R_v_ref_hist, t, W, ep.theta_k, ep.beta_k)
+            dqn_reward_prev = float(Q_curr_tmp - Q_ref_tmp)
+
+        elif mode == "Ablation: DQN + C3 Repair":
+            if dqn_agent is None:
+                raise ValueError("dqn_agent must be provided.")
+            prev_mcs_vec = R_mcs_hist[t - 1] if t > 0 else np.zeros(K, dtype=float)
+            s_dqn = dqn_agent.build_state(dqn_reward_prev, prev_mcs_vec, dqn_alpha_prev)
+            a_idx = dqn_agent.select_action(s_dqn, training=False)
+            alpha_t = float(dqn_agent.alpha_grid[a_idx])
+            dqn_alpha_prev = alpha_t
+            alpha_hist[t] = alpha_t
+            weights = r_bar_prev ** (-alpha_t)
+            x_tk, _, R_mcs, R_v, bler = inner_layer_bitrate_aware(
+                ep.cqi_obs[t], weights, ep.distances_2d[t], ep.theta_k, ep.beta_k,
+                R_v_hist, t, bt_grid, rb_bandwidth_mhz=cfg.rb_bandwidth_mhz,
+                window_size=cfg.window_size_t0, var_penalty=cfg.var_penalty,
+                distance_boost=cfg.distance_boost, pred_cqi_mean=None,
+                cqi_true_t=use_true_cqi[t] if use_true_cqi is not None else None,
+                enable_repair=True, prev_sum_k=win_prev_sum,
+                bler_steepness=cfg.bler_steepness,
+                uplink_power_cap=use_cap,
+                power_ref_rbs=cfg.power_ref_rbs,
+                eesm_mcs=use_eesm,
+                eesm_beta=cfg.eesm_beta,
+                olla_offsets=olla_off,
+                rbg_size=cfg.rbg_size,
+            )
+            dqn_reward_prev = float(Q_t_hist[t - 1]) if t > 0 else 0.0
+
+        elif mode in (
+            "Proposed (C1-C5)",
+            "Ablation: PPO + C3 (No LSTM)",
+        ):
+            if ppo_agent is None:
+                raise ValueError(f"ppo_agent must be provided for '{mode}'.")
+            use_pred = mode == "Proposed (C1-C5)" and cfg.use_predictor
+            obs_mean_raw = obs_mean_raw_all[t]
+            pred_in = pred_cqi[t] if use_pred else obs_mean_raw
+            state_t = AttentionPPOAgent.build_uav_state(
+                ep, t, pred_in, r_bar_prev, last_rb_share, N,
+                obs_mean_t=obs_mean_all[t], obs_mean_prev=obs_mean_all[t - 1] if t > 0 else None,
+            )
+            alphas, _, _, _ = ppo_agent.act(state_t, deterministic=True)
+            alpha_hist[t] = alphas
+            weights = (r_bar_prev ** (-alphas)) * (ep.theta_k / cfg.theta_base)
+            x_tk, _, R_mcs, R_v, bler = inner_layer_bitrate_aware(
+                ep.cqi_obs[t],
+                weights,
+                ep.distances_2d[t],
+                ep.theta_k,
+                ep.beta_k,
+                R_v_hist,
+                t,
+                bt_grid,
+                rb_bandwidth_mhz=cfg.rb_bandwidth_mhz,
+                window_size=cfg.window_size_t0,
+                var_penalty=cfg.var_penalty,
+                distance_boost=cfg.distance_boost,
+                pred_cqi_mean=pred_in if (use_pred and cfg.predictor_in_weights) else None,
+                cqi_true_t=use_true_cqi[t] if use_true_cqi is not None else None,
+                enable_repair=cfg.enable_repair,
+                obs_mean_cqi=obs_mean_raw,
+                prev_sum_k=win_prev_sum,
+                bler_steepness=cfg.bler_steepness,
+                uplink_power_cap=use_cap,
+                power_ref_rbs=cfg.power_ref_rbs,
+                eesm_mcs=use_eesm,
+                eesm_beta=cfg.eesm_beta,
+                olla_offsets=olla_off,
+                rbg_size=cfg.rbg_size,
+            )
+        else:
+            raise ValueError(f"Unknown scheduler mode: {mode}")
+
+        t_sched_total += (time.perf_counter() - t0) * 1000.0
+
+        if olla is not None:
+            olla.update(bler, np.sum(x_tk, axis=1) > 0, rng=olla_rng)
+
+        r_v_nom = np.where(bler < 0.999999, R_v / np.maximum(1.0 - bler, 1e-6), 0.0)
+        if cfg.bitrate_hysteresis_mbps > 0.0 and t > 0:
+            keep = (
+                (prev_rv_nom > 0.0)
+                & (prev_rv_nom <= R_mcs + 1e-9)
+                & (np.abs(r_v_nom - prev_rv_nom) < cfg.bitrate_hysteresis_mbps)
+            )
+            r_v_nom = np.where(keep, prev_rv_nom, r_v_nom)
+            R_v = r_v_nom * (1.0 - bler)
+        prev_rv_nom = r_v_nom
+        rv_nom_hist[t] = r_v_nom
+
+        if harq is not None:
+            R_v = harq.step(t, r_v_nom, bler)
+
+        x_history[t] = x_tk
+        last_rb_share = np.sum(x_tk, axis=1) / float(N)
+        R_v_hist[t] = R_v
+        win_prev_sum = win_prev_sum + R_v
+        if W > 1 and t >= W - 1:
+            win_prev_sum = win_prev_sum - R_v_hist[t - (W - 1)]
+        R_mcs_hist[t] = R_mcs
+        bler_hist[t] = bler
+        Q_tk, Q_t, _ = compute_video_quality(R_v_hist, t, cfg.window_size_t0, ep.theta_k, ep.beta_k)
+        Q_t_hist[t] = Q_t
+        Q_tk_hist[t] = Q_tk
+        bw_uav_hist[t] = np.sum(x_tk, axis=1) * cfg.rb_bandwidth_mhz
+        waste_hist[t] = np.sum(np.maximum(R_mcs - R_v, 0.0))
+
+    w = min(cfg.warmup_ttis, max(0, T - 10))
+    avg_q_per_uav = np.mean(Q_tk_hist[w:], axis=0)
+    jfi = jain_fairness_index(avg_q_per_uav)
+    p5_q = float(np.percentile(avg_q_per_uav, 5))
+    outage_per_uav = np.mean(R_v_hist[w:] <= 0.01, axis=0)
+    p95_lat_ms, mean_buf_pkts, harq_drop_rate = harq.summary() if harq is not None else (cfg.tti_duration_ms, 0.0, 0.0)
+    dur_s = max((T - w - 1) * cfg.tti_duration_ms * 1e-3, 1e-6)
+    switches_per_sec = float(np.sum(np.abs(np.diff(rv_nom_hist[w:], axis=0)) > 1e-6)) / (K * dur_s) if T - w > 1 else 0.0
+
+    return {
+        "mode": mode,
+        "Q_t": Q_t_hist,
+        "Q_tk": Q_tk_hist,
+        "R_mcs_sum": np.sum(R_mcs_hist, axis=1),
+        "R_v_sum": np.sum(R_v_hist, axis=1),
+        "R_mcs_hist": R_mcs_hist,
+        "R_v_hist": R_v_hist,
+        "bw_uav": bw_uav_hist,
+        "waste_mbps": waste_hist,
+        "bler_hist": bler_hist,
+        "x_hist": x_history,
+        "alpha_hist": alpha_hist,
+        "jains_fi": jfi,
+        "p5_quality": p5_q,
+        "outage_rate": outage_per_uav,
+        "p95_latency_ms": p95_lat_ms,
+        "mean_buffer_pkts": mean_buf_pkts,
+        "harq_drop_rate": harq_drop_rate,
+        "switches_per_sec": switches_per_sec,
+        "ms_per_tti": t_sched_total / max(T, 1),
+    }

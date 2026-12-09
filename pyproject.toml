@@ -1,0 +1,12 @@
+[project]
+name = "uav-communication"
+version = "0.1.0"
+requires-python = ">=3.14"
+dependencies = [
+    "matplotlib>=3.7",
+    "numpy>=1.24",
+    "opencv-python-headless>=4.8",
+    "pandas>=2.0",
+    "pandas-stubs~=3.1.1",
+    "torch>=2.0",
+]

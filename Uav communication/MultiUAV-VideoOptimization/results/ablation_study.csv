@@ -1,0 +1,5 @@
+variant,mean_quality,jain_fairness,outage_pct,spectrum_eff_pct,ms_per_tti
+"1. Base Paper DQN (Scalar alpha, Greedy)",39.88,0.9604,51.9,56.4,0.295
+2. + C3 Bitrate-Aware Repair (DQN+C3),42.86,0.9769,10.03,74.7,0.575
+3. + Attention-PPO & Content (C1+C3+C4),43.45,0.9812,12.25,80.2,0.517
+4. Full Proposed (C1-C5 w/ LSTM+BLER),43.43,0.9813,12.36,80.3,0.586

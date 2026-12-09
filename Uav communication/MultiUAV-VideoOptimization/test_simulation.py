@@ -1,0 +1,300 @@
+"""Unit and integration tests for MultiUAV-VideoOptimization."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import numpy as np
+import pytest
+
+import main as entry_main
+from uav_opt.agents import (
+    AttentionPPOAgent,
+    BasePaperDQNAgent,
+    ChannelPredictorLSTM,
+    train_base_dqn,
+    train_cqi_predictor,
+)
+from uav_opt.channel_a2g import LAWNChannelSimulator
+from uav_opt.channel_paper import PaperChannelSimulator
+from uav_opt.config import SimConfig, save_config_json, set_global_seed
+from uav_opt.inner_base import inner_layer_base
+from uav_opt.inner_c3 import inner_layer_bitrate_aware
+from uav_opt.link import compute_mcs_and_video_rate
+from uav_opt.metrics import jain_fairness_index
+from uav_opt.schedulers import evaluate_scheduler
+from uav_opt.tables import CQI_SE_TABLE, CQI_SINR_THRESHOLDS, MCS_SE_TABLE
+from uav_opt.video import compute_video_quality
+
+
+def test_tables_monotonic_and_bounds() -> None:
+    assert len(CQI_SE_TABLE) == 16
+    assert CQI_SE_TABLE[0] == 0.0
+    assert np.all(np.diff(CQI_SE_TABLE) > 0)
+    assert len(MCS_SE_TABLE) == 28
+    assert np.all(np.diff(MCS_SE_TABLE) > 0)
+    assert len(CQI_SINR_THRESHOLDS) == 14
+    assert np.all(np.diff(CQI_SINR_THRESHOLDS) > 0)
+
+
+def test_config_json_logging(tmp_path: Path) -> None:
+    cfg = SimConfig(scenario="paper", master_seed=123, num_uavs=8, total_rbs=25)
+    out = save_config_json(cfg, tmp_path / "run_001", extra={"phase": "0"})
+    assert out.exists()
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["config"]["scenario"] == "paper"
+    assert data["config"]["master_seed"] == 123
+    assert data["phase"] == "0"
+
+
+def test_channel_bounds_and_reproducibility() -> None:
+    cfg = SimConfig(num_uavs=8, total_rbs=25, eval_steps=30)
+    for sim_cls in (PaperChannelSimulator, LAWNChannelSimulator):
+        sim = sim_cls(cfg)
+        ep1 = sim.generate(K=8, N=25, T=30, seed=77)
+        ep2 = sim.generate(K=8, N=25, T=30, seed=77)
+        assert ep1.cqi_true.shape == (30, 8, 25)
+        assert np.array_equal(ep1.cqi_true, ep2.cqi_true)
+        assert np.array_equal(ep1.cqi_obs, ep2.cqi_obs)
+        assert np.all((ep1.cqi_true >= 1) & (ep1.cqi_true <= 15))
+        assert np.all((ep1.cqi_obs >= 1) & (ep1.cqi_obs <= 15))
+
+
+def test_ofdma_and_rate_ordering() -> None:
+    rng = np.random.default_rng(42)
+    K, N = 12, 52
+    cqi = rng.integers(1, 16, size=(K, N))
+    weights = rng.uniform(0.5, 2.0, size=K)
+    bt = SimConfig().discrete_bitrates()
+
+    x_base, R_cqi, R_mcs, R_v, bler = inner_layer_base(cqi, weights, bt)
+    assert x_base.shape == (K, N)
+    assert np.all(np.sum(x_base, axis=0) == 1)
+    assert np.all(R_v <= R_mcs + 1e-9)
+    assert np.all(R_mcs <= R_cqi + 1e-9)
+    assert np.all(bler == 0.0)
+
+    R_v_hist = np.zeros((15, K), dtype=float)
+    dists = np.array([400.0, 800.0, 1200.0, 1600.0] * 3)
+    theta_k = np.full(K, 0.976)
+    beta_k = np.full(K, 143.2)
+    x_c3, R_cqi_c3, R_mcs_c3, R_v_c3, _ = inner_layer_bitrate_aware(
+        cqi, weights, dists, theta_k, beta_k, R_v_hist, 5, bt, enable_repair=True
+    )
+    assert np.all(np.sum(x_c3, axis=0) == 1)
+    assert np.all(R_v_c3 <= R_mcs_c3 + 1e-9)
+    assert np.all(R_mcs_c3 <= R_cqi_c3 + 1e-9)
+
+
+def test_video_quality_and_jain_fairness() -> None:
+    R_v_hist = np.ones((10, 4), dtype=float) * 2.0
+    Q_tk, Q_sum, R_bar = compute_video_quality(R_v_hist, t=9, window_size=10)
+    expected = 0.976 * np.log10(143.2 * 2.0)
+    assert np.allclose(R_bar, 2.0)
+    assert np.allclose(Q_tk, expected)
+    assert pytest.approx(Q_sum, rel=1e-6) == 4.0 * expected
+    assert pytest.approx(jain_fairness_index(Q_tk), rel=1e-6) == 1.0
+
+
+def test_agents_smoke_step() -> None:
+    set_global_seed(42)
+    cfg = SimConfig(
+        num_uavs=8,
+        total_rbs=25,
+        eval_steps=25,
+        dqn_episodes=2,
+        dqn_episode_steps=20,
+        lstm_epochs=2,
+    )
+    predictor, stats = train_cqi_predictor(cfg, seed=42)
+    assert isinstance(predictor, ChannelPredictorLSTM)
+    assert "lstm_mae" in stats
+
+    dqn_agent, dqn_hist = train_base_dqn(cfg, seed=42)
+    assert isinstance(dqn_agent, BasePaperDQNAgent)
+    assert len(dqn_hist) == 2
+
+    ppo_agent = AttentionPPOAgent(cfg)
+    ep = LAWNChannelSimulator(cfg).generate(K=8, N=25, T=25, seed=42)
+    res_pf = evaluate_scheduler(ep, "PF", cfg)
+    res_dqn = evaluate_scheduler(ep, "Base Paper (DQN)", cfg, dqn_agent=dqn_agent)
+    assert res_pf["Q_t"].shape == (25,)
+    assert res_dqn["Q_t"].shape == (25,)
+    assert ppo_agent.cfg.num_uavs == 8
+
+
+def test_main_phase0_cli(tmp_path: Path) -> None:
+    rc = entry_main.main(["--scenario", "paper", "--phase", "0", "--run-id", "test_p0", "--output-dir", str(tmp_path)])
+    assert rc == 0
+    assert (tmp_path / "test_p0" / "config.json").exists()
+
+
+def test_paper_channel_and_dqn_faithfulness() -> None:
+    cfg = SimConfig(scenario="paper", num_uavs=20, total_rbs=52, eval_steps=40, content_aware=False)
+    ep = PaperChannelSimulator(cfg).generate(seed=42)
+    assert ep.cqi_delay == 0
+    assert np.array_equal(ep.cqi_true, ep.cqi_obs)
+    assert np.allclose(ep.theta_k, 0.976)
+    assert np.allclose(ep.beta_k, 143.2)
+    # Check distance-dependent q_max bounds
+    assert np.max(ep.cqi_true[:, 0:5, :]) <= 15
+    assert np.max(ep.cqi_true[:, 5:10, :]) <= 11
+    assert np.max(ep.cqi_true[:, 10:15, :]) <= 8
+    assert np.max(ep.cqi_true[:, 15:20, :]) <= 5
+
+    agent = BasePaperDQNAgent(cfg, seed=42)
+    assert agent.state_dim == 2 + max(24, cfg.num_uavs)
+    assert agent.policy_net.net[0].out_features == 256
+    assert agent.policy_net.net[2].out_features == 256
+
+
+def test_main_phase1_fast_cli(tmp_path: Path) -> None:
+    rc = entry_main.main([
+        "--scenario", "paper", "--phase", "1", "--fast",
+        "--run-id", "test_p1", "--output-dir", str(tmp_path), "--no-show",
+    ])
+    assert rc == 0
+    assert (tmp_path / "test_p1" / "paper_summary_10seeds.csv").exists()
+    assert (tmp_path / "test_p1" / "paper_fig7_convergence.png").exists()
+
+
+def test_a2g_mobility_power_cap_and_harq() -> None:
+    from uav_opt.link import HARQTracker, apply_uplink_power_cap
+
+    cfg = SimConfig(scenario="a2g", num_uavs=8, total_rbs=25, eval_steps=150, mobility_mode="waypoint", mobility_time_scale=25.0)
+    ep = LAWNChannelSimulator(cfg).generate(seed=42)
+    disp = np.linalg.norm(ep.positions[-1] - ep.positions[0], axis=1)
+    assert np.all(disp > 10.0)  # UAVs move meaningfully during the episode
+
+    # Uplink power cap reduces per-RB capacity when n_rb > power_ref_rbs
+    x_hog = np.zeros((4, 20), dtype=int)
+    x_hog[0, :] = 1
+    r_true = np.full((4, 20), 4.0)
+    r_capped = apply_uplink_power_cap(r_true, x_hog, power_ref_rbs=4.0)
+    assert np.all(r_capped[0] < r_true[0])
+    assert np.allclose(r_capped[1:], r_true[1:])
+
+    # HARQ tracker retransmits and records latency
+    harq = HARQTracker(num_uavs=4, max_retx=3, rtt_ttis=4, seed=42)
+    for t in range(20):
+        harq.step(t, np.array([1.0, 1.0, 0.0, 0.0]), np.array([0.5, 0.0, 0.0, 0.0]))
+    p95_lat, mean_buf, drop_rate = harq.summary()
+    assert p95_lat >= 1.0
+    assert mean_buf >= 0.0
+    assert 0.0 <= drop_rate <= 1.0
+
+
+def test_main_phase2_fast_cli(tmp_path: Path) -> None:
+    rc = entry_main.main([
+        "--scenario", "a2g", "--phase", "2", "--fast",
+        "--run-id", "test_p2", "--output-dir", str(tmp_path), "--no-show",
+    ])
+    assert rc == 0
+    assert (tmp_path / "test_p2" / "benchmark_summary.csv").exists()
+    assert (tmp_path / "test_p2" / "6_scalability_robustness_and_ablation.png").exists()
+
+
+def test_c3_dp_mckp_and_lagrangian_bound() -> None:
+    from uav_opt.inner_c3 import inner_layer_dp_mckp, inner_layer_lagrangian_bound
+
+    rng = np.random.default_rng(7)
+    K, N = 4, 12
+    cqi = rng.integers(3, 14, size=(K, N))
+    theta_k = np.full(K, 0.976)
+    beta_k = np.full(K, 143.2)
+    R_v_hist = np.zeros((10, K), dtype=float)
+    bt = SimConfig().discrete_bitrates()
+
+    q_dp, counts = inner_layer_dp_mckp(cqi, theta_k, beta_k, R_v_hist, t=0, bitrates_avail=bt)
+    q_lag = inner_layer_lagrangian_bound(cqi, theta_k, beta_k, R_v_hist, t=0)
+    assert np.sum(counts) == N
+    assert q_lag >= q_dp - 1e-6
+
+    # Compare against greedy base
+    _, _, _, rv_base, _ = inner_layer_base(cqi, np.ones(K), bt)
+    R_v_hist[0] = rv_base
+    _, q_base, _ = compute_video_quality(R_v_hist, t=0, window_size=10, theta_k=theta_k, beta_k=beta_k)
+    assert q_dp >= q_base - 1e-6
+
+
+def test_c3_rbg_and_repair_monotonicity() -> None:
+    rng = np.random.default_rng(123)
+    K, N = 8, 24
+    bt = SimConfig().discrete_bitrates()
+    theta_k = np.full(K, 0.976)
+    beta_k = np.full(K, 143.2)
+    dists = np.array([400.0, 800.0, 1200.0, 1600.0] * 2)
+    R_v_hist = np.zeros((10, K), dtype=float)
+
+    for t in range(10):
+        cqi = rng.integers(2, 15, size=(K, N))
+        weights = rng.uniform(0.5, 2.0, size=K)
+        x_no, _, _, rv_no, _ = inner_layer_bitrate_aware(
+            cqi, weights, dists, theta_k, beta_k, R_v_hist, t, bt, enable_repair=False
+        )
+        x_rep, r_cqi_r, r_mcs_r, rv_rep, _ = inner_layer_bitrate_aware(
+            cqi, weights, dists, theta_k, beta_k, R_v_hist, t, bt, enable_repair=True
+        )
+        assert np.all(np.sum(x_rep, axis=0) == 1)
+        assert np.all(rv_rep <= r_mcs_r + 1e-9)
+        assert np.all(r_mcs_r <= r_cqi_r + 1e-9)
+
+        h_no = R_v_hist.copy()
+        h_no[t] = rv_no
+        h_rep = R_v_hist.copy()
+        h_rep[t] = rv_rep
+        _, q_no, _ = compute_video_quality(h_no, t, 10, theta_k, beta_k)
+        _, q_rep, _ = compute_video_quality(h_rep, t, 10, theta_k, beta_k)
+        assert q_rep >= q_no - 1e-9
+        R_v_hist[t] = rv_rep
+
+    # Contiguous RBG allocation (rbg_size=4)
+    x_rbg, _, _, _, _ = inner_layer_base(rng.integers(1, 16, size=(K, N)), np.ones(K), bt, rbg_size=4)
+    for g0 in range(0, N, 4):
+        owners = np.argmax(x_rbg[:, g0 : g0 + 4], axis=0)
+        assert np.all(owners == owners[0])
+
+
+def test_c5_eesm_and_olla() -> None:
+    from uav_opt.link import OLLAController, eesm_effective_se
+
+    x = np.array([[1, 1, 1, 1]], dtype=int)
+    r_cqi = np.array([[1.0, 2.0, 5.0, 6.0]])
+    se_eff = eesm_effective_se(r_cqi, x, beta_eesm=1.5)
+    assert 0.0 < se_eff[0] <= np.mean(r_cqi) + 1e-9
+
+    olla = OLLAController(num_uavs=2, target_bler=0.10, step_up=0.05)
+    for _ in range(50):
+        olla.update(np.array([0.25, 0.0]), np.array([True, True]))
+    assert olla.offsets[0] < 0.0  # High BLER backs off offset
+    assert olla.offsets[1] > 0.0  # Zero BLER increases offset
+
+
+def test_c1_c2_sac_td3_transformer_smoke() -> None:
+    from uav_opt.agents import (
+        AttentionActorCritic,
+        ChannelPredictorTransformer,
+        train_offpolicy_agent,
+    )
+
+    cfg = SimConfig(
+        num_uavs=6, total_rbs=25, eval_steps=20, ppo_episodes=2, ppo_episode_steps=15,
+        lstm_epochs=2, predictor_type="transformer",
+    )
+    pred, stats = train_cqi_predictor(cfg, seed=42)
+    assert isinstance(pred, ChannelPredictorTransformer)
+    assert "movavg_mae" in stats
+
+    # Plain MLP and scalar-alpha variants
+    import torch
+    x = torch.randn(2, 6, 9)
+    net_mlp = AttentionActorCritic(use_attention=False, scalar_alpha=True)
+    mu, std, val = net_mlp(x)
+    assert mu.shape == (2, 6)
+    assert torch.allclose(mu[:, 0], mu[:, 1])  # Scalar alpha identical across UAVs
+
+    sac_ag, sac_h = train_offpolicy_agent(cfg, algo="sac", predictor=pred, seed=42)
+    td3_ag, td3_h = train_offpolicy_agent(cfg, algo="td3", predictor=pred, seed=42)
+    assert len(sac_h) == 2 and len(td3_h) == 2
+    assert sac_ag.act(np.zeros((6, 9), dtype=np.float32), deterministic=True)[0].shape == (6,)
+    assert td3_ag.act(np.zeros((6, 9), dtype=np.float32), deterministic=True)[0].shape == (6,)

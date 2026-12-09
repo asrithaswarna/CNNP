@@ -1,0 +1,21 @@
+uav_id,distance_m,video_class,theta_k,mean_video_quality,mean_bw_mhz,mean_video_bitrate_mbps,outage_pct
+UAV-01,385.0,Low (Static/Rural),0.85,2.19,0.4314,2.136,0.36
+UAV-02,398.1,Medium (Traffic),0.976,2.443,0.4468,2.26,0.71
+UAV-03,412.8,High (Dense Urban),1.15,2.791,0.4899,2.601,1.43
+UAV-04,410.1,Low (Static/Rural),0.85,2.177,0.4461,2.048,0.0
+UAV-05,401.7,Medium (Traffic),0.976,2.449,0.4314,2.293,0.0
+UAV-06,814.3,High (Dense Urban),1.15,2.583,0.4911,1.755,8.21
+UAV-07,811.7,Low (Static/Rural),0.85,1.987,0.4089,1.271,10.71
+UAV-08,801.2,Medium (Traffic),0.976,2.291,0.4307,1.599,10.71
+UAV-09,814.9,High (Dense Urban),1.15,2.456,0.4905,1.388,9.29
+UAV-10,786.4,Low (Static/Rural),0.85,2.054,0.3889,1.49,9.64
+UAV-11,1204.7,Medium (Traffic),0.976,2.06,0.4648,0.972,14.29
+UAV-12,1187.6,High (Dense Urban),1.15,2.383,0.5252,1.201,11.07
+UAV-13,1185.4,Low (Static/Rural),0.85,1.893,0.4442,1.02,20.36
+UAV-14,1213.4,Medium (Traffic),0.976,2.121,0.4828,1.116,15.36
+UAV-15,1187.6,High (Dense Urban),1.15,2.429,0.5169,1.268,13.57
+UAV-16,1586.3,Low (Static/Rural),0.85,1.63,0.4796,0.53,28.57
+UAV-17,1608.9,Medium (Traffic),0.976,1.852,0.5175,0.674,28.21
+UAV-18,1614.2,High (Dense Urban),1.15,2.094,0.5561,0.823,23.57
+UAV-19,1585.9,Low (Static/Rural),0.85,1.685,0.4159,0.615,24.64
+UAV-20,1612.2,Medium (Traffic),0.976,1.987,0.5014,0.81,20.71
