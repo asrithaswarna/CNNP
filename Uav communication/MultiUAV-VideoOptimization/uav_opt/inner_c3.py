@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from typing import Dict, Optional, Tuple
+from bisect import bisect_right
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -41,13 +42,29 @@ def inner_layer_bitrate_aware(
     eesm_beta: float = 1.5,
     olla_offsets: Optional[np.ndarray] = None,
     rbg_size: int = 1,
+    max_bundle: int = 5,
+    starved_bonus: float = 1.25,
+    swap_starved: int = 4,
+    swap_donors: int = 2,
+    polish_iters: int = 0,
+    init_owner: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """C3 Bitrate-Aware Inner Layer: Variance Filter + Slack Reclaim + Knapsack Bundling.
 
     Guarantees:
       - Strict feasibility: sum_k x_{t,k,n} = 1, R^{MCS} <= R^{CQI}, R^V <= R^{MCS}.
-      - Monotonic improvement of instantaneous fleet video quality over greedy RRM.
+      - Planned (nominal-rate) fleet quality never below plain greedy: a guard falls back to greedy.
+        This is a statement about the planning rates; with HARQ/BLER the realised quality can differ.
+      - RBG granularity (rbg_size > 1) is respected by skipping repair, because the repair stages
+        move single RBs and would break the group constraint.
+
+    Stages: 0 greedy per-RB winner, 1 slack reclaim, 2 knapsack bundling of freed RBs,
+    3 donor-to-starved swap, 4 optional single-RB polish (off by default: +0.1-0.2% quality for ~2x time).
+    Complexity per TTI: O(K*N) for stage 0/1, O(K*F*max_bundle) for stage 2, and
+    O(swap_starved*swap_donors + polish_iters*K^2) rate evaluations for stages 3-4.
     """
+    if rbg_size > 1:
+        enable_repair = False
     K, N = cqi_obs_t.shape
     k_idx = _UAV_ARANGE_CACHE.get(K)
     if k_idx is None:
@@ -94,6 +111,9 @@ def inner_layer_bitrate_aware(
             winners[g0:g1] = int(np.argmax(np.sum(w_rb[:, g0:g1], axis=1)))
     else:
         winners = np.argmax(w_lut[k_idx, cqi_obs_t], axis=0)
+    if init_owner is not None:
+        # Start the repair from an externally chosen allocation (e.g. Round Robin) instead of the weighted argmax
+        winners = np.asarray(init_owner, dtype=int)
     winners_list = winners.tolist()
 
     if not enable_repair:
@@ -282,7 +302,7 @@ def inner_layer_bitrate_aware(
             if F <= 0:
                 break
             bundles: List[Tuple[float, int, List[int], float]] = []
-            max_b = min(F, 5)
+            max_b = min(F, max_bundle)
             for k in range(K):
                 if skip_k[k]:
                     continue
@@ -324,7 +344,7 @@ def inner_layer_bitrate_aware(
                             while m_idx < 27 and mcs_se_tup[m_idx + 1] <= avg_se + 1e-9:
                                 m_idx += 1
                         if m_idx >= 0 and mcs_se_tup[m_idx] * cnt >= tc_se_req:
-                            mult = 1.25 if R_v[k] <= 0.0 else 1.0
+                            mult = starved_bonus if R_v[k] <= 0.0 else 1.0
                             bundles.append(((dq_k / len(b_rbs)) * mult, k, b_rbs, se_acc))
                             found = True
                             break
@@ -404,14 +424,14 @@ def inner_layer_bitrate_aware(
             key=q_curr.__getitem__,
             reverse=True,
         )
-        for k_starve in zero_uavs[:4]:
+        for k_starve in zero_uavs[:swap_starved]:
             donors = [d for d in donors if rb_counts[d] >= 2 and R_v[d] > c1]
             if not donors:
                 break
             best_swap = None
             best_net_dq = 0.0
             row_s = r_cqi_list[k_starve]
-            for d in donors[:2]:
+            for d in donors[:swap_donors]:
                 row_d = r_cqi_list[d]
                 alloc_d = alloc_lists[d]
                 min1_n = alloc_d[0]
@@ -471,7 +491,49 @@ def inner_layer_bitrate_aware(
                 q_curr[d_win] = _uav_q(d_win, R_v[d_win])
                 q_curr[k_starve] = _uav_q(k_starve, R_v[k_starve])
 
-    # Monotonicity guard: never return worse observed quality than plain greedy
+    # --------------------------------------------------------------------------
+    # STAGE 4: Single-RB local polish (accept only strictly positive net quality gain)
+    # --------------------------------------------------------------------------
+    if polish_iters > 0 and K > 1:
+        if q_curr is None:
+            q_curr = [_uav_q(k, R_v[k]) for k in range(K)]
+        for _ in range(polish_iters):
+            best = None
+            best_gain = 1e-6
+            order_r = sorted(range(K), key=lambda k: q_curr[k])[:3]
+            for r in order_r:
+                row_r = r_cqi_list[r]
+                for d in range(K):
+                    if d == r or rb_counts[d] < 2:
+                        continue
+                    row_d = r_cqi_list[d]
+                    q_d_old = q_curr[d]
+                    q_r_old = q_curr[r]
+                    cands = sorted(alloc_lists[d], key=row_d.__getitem__)[:2]
+                    for n_mv in cands:
+                        d_sum = cqi_sums[d] - row_d[n_mv]
+                        r_sum = cqi_sums[r] + row_r[n_mv]
+                        _, rv_d = _fast_rate(d_sum, rb_counts[d] - 1)
+                        _, rv_r = _fast_rate(r_sum, rb_counts[r] + 1)
+                        gain = (_uav_q(d, rv_d) - q_d_old) + (_uav_q(r, rv_r) - q_r_old)
+                        if gain > best_gain:
+                            best_gain = gain
+                            best = (r, d, n_mv)
+            if best is None:
+                break
+            r, d, n_mv = best
+            alloc_lists[d].remove(n_mv)
+            alloc_lists[r].append(n_mv)
+            rb_counts[d] -= 1
+            rb_counts[r] += 1
+            cqi_sums[d] -= r_cqi_list[d][n_mv]
+            cqi_sums[r] += r_cqi_list[r][n_mv]
+            R_mcs[d], R_v[d] = _fast_rate(cqi_sums[d], rb_counts[d])
+            R_mcs[r], R_v[r] = _fast_rate(cqi_sums[r], rb_counts[r])
+            q_curr[d] = _uav_q(d, R_v[d])
+            q_curr[r] = _uav_q(r, R_v[r])
+
+    # Monotonicity guard: never return worse planned quality than plain greedy
     if sum(_uav_q(k, R_v[k]) for k in range(K)) < sum(_uav_q(k, rv_greedy[k]) for k in range(K)) - 1e-9:
         x_tk = np.zeros((K, N), dtype=int)
         x_tk[winners, n_idx_arr] = 1
@@ -528,10 +590,12 @@ def inner_layer_dp_mckp(
     rb_bandwidth_mhz: float = 0.180,
     window_size: int = 10,
 ) -> Tuple[float, np.ndarray]:
-    """Exact DP Multiple-Choice Knapsack benchmark over RB counts (for small K, N).
+    """DP multiple-choice knapsack UPPER BOUND on the one-step quality sum (small K, N).
 
-    Each UAV k choosing m in 0..N RBs achieves its best m-RB spectral efficiency sum.
-    Returns (optimal_Q_sum, rb_counts_per_uav).
+    Each UAV k choosing m in 0..N RBs gets the sum of its m best RBs, ignoring that an RB can serve
+    only one UAV (relaxed exclusivity), and it ignores link errors. It is therefore an upper bound,
+    valid as a reference only on the error-free paper channel, not an achievable optimum.
+    Returns (upper_bound_Q_sum, rb_counts_per_uav).
     """
     K, N = cqi_obs_t.shape
     r_obs = CQI_SE_TABLE[cqi_obs_t]

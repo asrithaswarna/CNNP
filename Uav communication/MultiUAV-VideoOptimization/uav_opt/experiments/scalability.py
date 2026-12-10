@@ -25,6 +25,8 @@ def run_scalability_and_ablation(
     """Run Bandwidth, UAV Count (Zero-Shot), Bitrate Step, CQI Delay, and Ablation studies."""
     sim = PaperChannelSimulator(cfg) if cfg.scenario == "paper" else LAWNChannelSimulator(cfg)
     modes = ["Base Paper (DQN)", "Proportional Fair (PF)", "Best-CQI", "Round Robin (RR)"]
+    # Same C3 repair on every allocator, so the sweeps show the repair gain separately from learning
+    modes += ["Ablation: DQN + C3 Repair", "PF + C3 Repair", "RR + C3 Repair"]
     if ppo_agent is not None:
         modes.insert(0, "Proposed (C1-C5)")
     T_exp = 120

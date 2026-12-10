@@ -31,6 +31,8 @@ def run_paper_reproduction(
     assert cfg.scenario == "paper", "run_paper_reproduction requires cfg.scenario == 'paper'"
     sim = PaperChannelSimulator(cfg)
     modes = ["Base Paper (DQN)", "Proportional Fair (PF)", "Round Robin (RR)", "Best-CQI"]
+    # Extra rows (not part of the paper): the same C3 repair applied to each allocator
+    modes += ["Ablation: DQN + C3 Repair", "PF + C3 Repair", "RR + C3 Repair"]
 
     # 1. Train Base Paper DQN (Fig. 7)
     dqn_agent, dqn_hist = train_base_dqn(cfg, seed=seed)

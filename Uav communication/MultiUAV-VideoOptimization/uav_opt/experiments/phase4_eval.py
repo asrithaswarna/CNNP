@@ -18,7 +18,6 @@ from uav_opt.agents import (
 )
 from uav_opt.channel_a2g import LAWNChannelSimulator
 from uav_opt.config import SimConfig
-from uav_opt.inner_c3 import inner_layer_dp_mckp, inner_layer_lagrangian_bound
 from uav_opt.schedulers import evaluate_scheduler
 from uav_opt.tables import DISTANCES_M
 from uav_opt.video import compute_video_quality
@@ -166,33 +165,8 @@ def run_phase4_evaluation(
     )
     conv_df.to_csv(output_dir / "phase4_convergence_speed.csv", index=False)
 
-    # 3. Small-K DP & Lagrangian upper bound (K=6, N=18)
-    dp_rows: List[Dict[str, Any]] = []
-    bt_grid = cfg.discrete_bitrates()
-    T_dp = min(T_eval, 40)
-    for s_eval in seeds:
-        ep_sm = sim.generate(K=6, N=18, T=T_dp, seed=s_eval + 900)
-        res_c3 = evaluate_scheduler(ep_sm, "Proposed (C1-C5)", cfg, ppo_agent=ppo_agent, predictor=predictor)
-        res_pf = evaluate_scheduler(ep_sm, "Proportional Fair (PF)", cfg)
-        dp_qs, lag_qs = [], []
-        rv_dp_hist = np.zeros((T_dp, 6), dtype=float)
-        for t in range(T_dp):
-            q_dp, _ = inner_layer_dp_mckp(ep_sm.cqi_obs[t], ep_sm.theta_k, ep_sm.beta_k, rv_dp_hist, t, bt_grid, cfg.rb_bandwidth_mhz, cfg.window_size_t0)
-            q_lag = inner_layer_lagrangian_bound(ep_sm.cqi_obs[t], ep_sm.theta_k, ep_sm.beta_k, rv_dp_hist, t, cfg.rb_bandwidth_mhz, cfg.window_size_t0)
-            dp_qs.append(q_dp)
-            lag_qs.append(q_lag)
-            rv_dp_hist[t] = res_c3["R_v_hist"][t]
-        dp_rows.append(
-            {
-                "seed": s_eval,
-                "proposed_q": float(np.mean(res_c3["Q_t"][5:])),
-                "pf_q": float(np.mean(res_pf["Q_t"][5:])),
-                "dp_mckp_q": float(np.mean(dp_qs[5:])),
-                "lagrangian_bound_q": float(np.mean(lag_qs[5:])),
-            }
-        )
-    dp_df = pd.DataFrame(dp_rows).mean(numeric_only=True).to_frame().T
-    dp_df.to_csv(output_dir / "phase4_dp_lagrangian_smallK.csv", index=False)
+    # 3. (Removed) The DP / Lagrangian bound ignored link errors and was compared on the error-prone A2G channel.
+    #    The valid one-step gap analysis on the error-free channel is `python -m uav_opt.experiments.sensitivity gap`.
 
     # 4. Sweeps across 10 seeds (Bandwidth, K=8..40, Altitude, Bitrate step, Delay, Noise, Speed)
     sweep_modes = [
@@ -291,7 +265,6 @@ def run_phase4_evaluation(
     return {
         "main_df": main_df,
         "conv_df": conv_df,
-        "dp_df": dp_df,
         "ablation_df": ab_df,
         "gen_df": gen_df,
         "sweeps": {

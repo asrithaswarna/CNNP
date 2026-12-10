@@ -55,6 +55,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-predictor", action="store_true", help="C2 ablation: disable channel predictor.")
     parser.add_argument("--no-repair", action="store_true", help="C3 ablation: disable bitrate-aware repair.")
     parser.add_argument("--rbg-size", type=int, default=1, help="C3 contiguous RB-group size.")
+    parser.add_argument("--dqn-repair-train", action="store_true", help="Also train a DQN with the C3 repair step inside the loop (a2g).")
     parser.add_argument("--hysteresis", type=float, default=0.0, help="C3 bitrate switching hysteresis (Mbps).")
     parser.add_argument("--no-content-aware", action="store_true", help="C4 ablation: disable per-class (theta, beta).")
     parser.add_argument("--no-eesm", action="store_true", help="C5 ablation: disable EESM effective-SINR MCS.")
@@ -170,10 +171,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(" PHASE 4 ABLATION TABLE (Identical Channel & Link Adaptation)")
         print("=" * 104)
         print(p4["ablation_df"].round(3).to_string(index=False))
-        print("\n" + "=" * 104)
-        print(" PHASE 4 SMALL-K DP & LAGRANGIAN BOUND (K=6, N=18)")
-        print("=" * 104)
-        print(p4["dp_df"].round(3).to_string(index=False))
+        print("\n  (DP / Lagrangian gap analysis: python -m uav_opt.experiments.sensitivity gap)")
         print(f"\n  * Total Runtime      : {time.perf_counter() - t_pipeline_start:.2f} seconds")
         print(f"  * Output Directory   : {run_dir.resolve()}")
         return 0
@@ -219,6 +217,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"Mean Alpha={dqn_hist['dqn_mean_alpha'].iloc[-5:].mean():.2f}"
     )
 
+    dqn_c3_agent = None
+    if args.dqn_repair_train:
+        print("           Training a second DQN with the C3 repair step inside the loop...")
+        t0 = time.perf_counter()
+        dqn_c3_agent, dqn_c3_hist = train_base_dqn(cfg, seed=cfg.master_seed, inner="c3")
+        dqn_c3_hist.to_csv(run_dir / "dqn_c3_training.csv", index=False)
+        print(
+            f"           -> Done in {time.perf_counter() - t0:.2f}s | "
+            f"Final 10-Ep Avg Reward={dqn_c3_hist['dqn_reward_ma'].iloc[-1]:.2f} | "
+            f"Mean Alpha={dqn_c3_hist['dqn_mean_alpha'].iloc[-5:].mean():.2f}"
+        )
+
     print(f"\n[Step 3/6] Training Proposed Per-UAV Attention-PPO ({cfg.ppo_episodes} episodes)...")
     t0 = time.perf_counter()
     ppo_agent, ppo_hist = train_attention_ppo(cfg, predictor=predictor, seed=cfg.master_seed)
@@ -231,12 +241,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"\n[Step 4/6] Evaluating All Schedulers across {len(cfg.eval_seeds)} Independent Seeds...")
     t0 = time.perf_counter()
     rep_results, rep_ep, summary_df, dist_df = run_multi_seed_benchmark(
-        cfg, dqn_agent=dqn_agent, ppo_agent=ppo_agent, predictor=predictor
+        cfg, dqn_agent=dqn_agent, ppo_agent=ppo_agent, predictor=predictor, dqn_c3_agent=dqn_c3_agent
     )
     print(f"           -> Done in {time.perf_counter() - t0:.2f}s")
 
     print("\n[Step 5/6] Running Scalability, Robustness & Ablation Studies...")
     t0 = time.perf_counter()
+    per_seed = summary_df.attrs.get("per_seed")
+    if per_seed is not None:
+        from uav_opt.experiments.benchmark import paired_significance
+
+        per_seed.to_csv(run_dir / "benchmark_per_seed.csv", index=False)
+        algs = set(per_seed["algorithm"])
+        wanted = [
+            ("Ablation: DQN + C3 Repair", "RR + C3 Repair"),
+            ("Ablation: DQN + C3 Repair", "PF + C3 Repair"),
+            ("DQN (C3-trained) + C3 Repair", "RR + C3 Repair"),
+            ("DQN (C3-trained) + C3 Repair", "Ablation: DQN + C3 Repair"),
+            ("RR + C3 Repair", "Round Robin (RR)"),
+            ("PF + C3 Repair", "Proportional Fair (PF)"),
+            ("Ablation: DQN + C3 Repair", "Base Paper (DQN)"),
+            ("Proposed (C1-C5)", "RR + C3 Repair"),
+            ("Proposed (C1-C5)", "Ablation: DQN + C3 Repair"),
+        ]
+        sig = paired_significance(per_seed, [p for p in wanted if p[0] in algs and p[1] in algs])
+        sig.to_csv(run_dir / "significance_paired.csv", index=False)
+        print("\nPaired significance (same seeds, quality A - B):")
+        print(sig[["A", "B", "mean_diff_A_minus_B", "ci95_low", "ci95_high", "p_value"]].round(3).to_string(index=False))
+
     exp_dfs = run_scalability_and_ablation(
         cfg, dqn_agent=dqn_agent, ppo_agent=ppo_agent, predictor=predictor
     )

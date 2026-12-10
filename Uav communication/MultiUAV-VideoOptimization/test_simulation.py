@@ -298,3 +298,27 @@ def test_c1_c2_sac_td3_transformer_smoke() -> None:
     assert len(sac_h) == 2 and len(td3_h) == 2
     assert sac_ag.act(np.zeros((6, 9), dtype=np.float32), deterministic=True)[0].shape == (6,)
     assert td3_ag.act(np.zeros((6, 9), dtype=np.float32), deterministic=True)[0].shape == (6,)
+
+
+def test_segment_switch_rate_counts_segment_changes() -> None:
+    from uav_opt.schedulers import segment_switch_rate
+
+    bt = np.array([0.5, 1.0, 2.0])
+    # Per-TTI jitter inside a segment must not count as encoder switches
+    steady = np.tile(np.array([1.0, 1.1, 0.9, 1.05] * 25)[:, None], (3, 1))[:300]
+    assert segment_switch_rate(steady, bt, seg_ttis=100) == 0.0
+    # One real change (1.0 -> 2.0) at the segment boundary for the single UAV
+    step = np.concatenate([np.full((100, 1), 1.0), np.full((100, 1), 2.0), np.full((100, 1), 2.0)])
+    assert abs(segment_switch_rate(step, bt, seg_ttis=100, tti_ms=1.0) - 1 / 0.2) < 1e-9
+
+
+def test_c3_baselines_run_and_respect_ofdma() -> None:
+    from uav_opt.channel_paper import PaperChannelSimulator
+
+    cfg = SimConfig(scenario="paper", cqi_delay_ttis=0, cqi_est_error_std=0.0, content_aware=False, eval_steps=60)
+    ep = PaperChannelSimulator(cfg).generate(K=8, N=24, T=60, seed=3)
+    for mode in ("PF + C3 Repair", "RR + C3 Repair"):
+        res = evaluate_scheduler(ep, mode, cfg)
+        assert np.all(res["x_hist"].sum(axis=1) == 1)  # every RB owned by exactly one UAV, every TTI
+        assert np.all(res["R_v_hist"] <= res["R_mcs_hist"] + 1e-9)
+        assert res["switches_per_sec_seg"] >= 0.0

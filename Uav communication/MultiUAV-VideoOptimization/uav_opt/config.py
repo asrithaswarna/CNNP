@@ -57,6 +57,7 @@ class SimConfig:
     # --- Simulation & Evaluation Horizons ---
     eval_steps: int = 1000                 # TTIs per evaluation run
     eval_seeds: Tuple[int, ...] = (42, 101, 202, 303, 404, 505, 606, 707, 808, 909)
+    switch_segment_ttis: int = 50          # Encoder segment length (TTIs) for the bitrate-switch metric
     warmup_ttis: int = 20                  # Initial transient TTIs excluded from steady stats
 
     # --- C2: Lightweight LSTM Channel Predictor Hyperparameters ---

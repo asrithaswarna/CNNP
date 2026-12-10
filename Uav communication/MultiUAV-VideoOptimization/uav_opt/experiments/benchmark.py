@@ -18,11 +18,34 @@ from uav_opt.schedulers import evaluate_scheduler
 from uav_opt.tables import DISTANCES_M
 
 
+def paired_significance(raw_df: pd.DataFrame, pairs: List[Tuple[str, str]], metric: str = "mean_video_quality") -> pd.DataFrame:
+    """Paired comparison over the same evaluation seeds: mean difference, 95% CI and two-sided t-test p-value."""
+    from scipy import stats
+
+    rows: List[Dict[str, Any]] = []
+    for a, b in pairs:
+        da = raw_df[raw_df["algorithm"] == a].set_index("seed")[metric]
+        db = raw_df[raw_df["algorithm"] == b].set_index("seed")[metric]
+        common = da.index.intersection(db.index)
+        if len(common) < 2:
+            continue
+        diff = (da.loc[common] - db.loc[common]).to_numpy(dtype=float)
+        sd = float(np.std(diff, ddof=1))
+        se = sd / math.sqrt(len(diff))
+        t_crit = float(stats.t.ppf(0.975, len(diff) - 1))
+        p = float(stats.ttest_1samp(diff, 0.0).pvalue) if sd > 0 else 0.0
+        rows.append({"A": a, "B": b, "metric": metric, "n_seeds": len(diff), "mean_diff_A_minus_B": float(diff.mean()),
+                     "ci95_low": float(diff.mean() - t_crit * se), "ci95_high": float(diff.mean() + t_crit * se),
+                     "p_value": p, "significant_5pct": bool(p < 0.05)})
+    return pd.DataFrame(rows)
+
+
 def run_multi_seed_benchmark(
     cfg: SimConfig,
     dqn_agent: BasePaperDQNAgent,
     ppo_agent: Optional[AttentionPPOAgent] = None,
     predictor: Optional[ChannelPredictorLSTM] = None,
+    dqn_c3_agent: Optional[BasePaperDQNAgent] = None,
 ) -> Tuple[Dict[str, Dict[str, Any]], ChannelEpisode, pd.DataFrame, pd.DataFrame]:
     """Evaluate all schedulers over multiple random seeds with confidence stats."""
     sim = PaperChannelSimulator(cfg) if cfg.scenario == "paper" else LAWNChannelSimulator(cfg)
@@ -31,7 +54,13 @@ def run_multi_seed_benchmark(
         "Proportional Fair (PF)",
         "Round Robin (RR)",
         "Best-CQI",
+        # Same C3 repair applied to every allocator, so the repair gain is separated from learning
+        "Ablation: DQN + C3 Repair",
+        "PF + C3 Repair",
+        "RR + C3 Repair",
     ]
+    if dqn_c3_agent is not None:
+        modes.append("DQN (C3-trained) + C3 Repair")
     if ppo_agent is not None:
         modes.insert(0, "Proposed (C1-C5)")
 
@@ -48,7 +77,8 @@ def run_multi_seed_benchmark(
         w = min(cfg.warmup_ttis, max(0, cfg.eval_steps - 10))
         for mode in modes:
             res = evaluate_scheduler(
-                ep, mode, cfg, dqn_agent=dqn_agent, ppo_agent=ppo_agent, predictor=predictor
+                ep, mode, cfg, dqn_agent=dqn_agent, ppo_agent=ppo_agent, predictor=predictor,
+                dqn_c3_agent=dqn_c3_agent,
             )
             if s_idx == 0:
                 rep_results[mode] = res
@@ -79,6 +109,7 @@ def run_multi_seed_benchmark(
                     "p95_latency_ms": res["p95_latency_ms"],
                     "mean_buffer_pkts": res["mean_buffer_pkts"],
                     "switches_per_sec": res.get("switches_per_sec", 0.0),
+                    "switches_per_sec_seg": res.get("switches_per_sec_seg", 0.0),
                     "ms_per_tti": res["ms_per_tti"],
                 }
             )
@@ -118,6 +149,7 @@ def run_multi_seed_benchmark(
             p95_latency_ms=("p95_latency_ms", "mean"),
             mean_buffer_pkts=("mean_buffer_pkts", "mean"),
             switches_per_sec=("switches_per_sec", "mean"),
+            switches_per_sec_seg=("switches_per_sec_seg", "mean"),
             ms_per_tti=("ms_per_tti", "mean"),
         )
         .reset_index()
@@ -134,4 +166,5 @@ def run_multi_seed_benchmark(
         .reset_index()
     )
     assert rep_episode is not None
+    summary_df.attrs["per_seed"] = raw_df  # per-seed rows, used for paired significance tests
     return rep_results, rep_episode, summary_df, dist_df

@@ -12,6 +12,7 @@ from torch import nn
 from uav_opt.channel_a2g import LAWNChannelSimulator
 from uav_opt.channel_paper import PaperChannelSimulator
 from uav_opt.config import SimConfig, set_global_seed
+from uav_opt.inner_c3 import inner_layer_bitrate_aware
 from uav_opt.link import compute_mcs_and_video_rate
 from uav_opt.tables import CQI_SE_TABLE
 
@@ -131,8 +132,19 @@ def _fast_quality_sum(r_bar: np.ndarray, theta_k: np.ndarray, beta_k: np.ndarray
     return float(np.sum(np.maximum(theta_k[pos] * np.log10(beta_k[pos] * r_bar[pos]), 0.0)))
 
 
-def train_base_dqn(cfg: SimConfig, seed: int = 42) -> Tuple[BasePaperDQNAgent, pd.DataFrame]:
-    """Train Base Paper DQN Agent using Algorithm 1 (reward R_t = Q_t - Q_t^o)."""
+def train_base_dqn(
+    cfg: SimConfig, seed: int = 42, inner: str = "base"
+) -> Tuple[BasePaperDQNAgent, pd.DataFrame]:
+    """Train the DQN outer layer with Algorithm 1 (reward R_t = Q_t - Q_t^o).
+
+    inner="base": the paper's per-RB argmax inner layer (default, faithful reproduction).
+    inner="c3":   the C3 repair step is inside the training loop, and the reference Q_t^o is
+                  PF (alpha0=1) with the SAME repair, so the reward isolates the value of alpha
+                  rather than the value of the repair.
+    """
+    if inner not in ("base", "c3"):
+        raise ValueError("inner must be 'base' or 'c3'")
+    use_c3 = inner == "c3"
     torch.set_num_threads(1)
     set_global_seed(seed)
     agent = BasePaperDQNAgent(cfg, seed=seed)
@@ -183,24 +195,46 @@ def train_base_dqn(cfg: SimConfig, seed: int = 42) -> Tuple[BasePaperDQNAgent, p
             r_true = r_cqi_true_all[t] if r_cqi_true_all is not None else None
 
             # Adaptive DQN inner layer
-            winners = np.argmax((r_bar_prev ** (-alpha_t))[:, None] * r_obs, axis=0)
-            x_tk = np.zeros((K, N), dtype=int)
-            x_tk[winners, rb_arange] = 1
-            _, R_mcs, R_v, _ = compute_mcs_and_video_rate(
-                x_tk, r_obs, bitrates, rb_bw, r_cqi_true=r_true, bler_steepness=bler_slope
-            )
+            if use_c3:
+                prev_sum = R_v_hist[max(0, t - W + 1) : t].sum(axis=0)
+                _, _, R_mcs, R_v, _ = inner_layer_bitrate_aware(
+                    ep.cqi_obs[t], r_bar_prev ** (-alpha_t), ep.distances_2d[t], ep.theta_k, ep.beta_k,
+                    R_v_hist, t, bitrates, rb_bandwidth_mhz=rb_bw, window_size=W,
+                    var_penalty=cfg.var_penalty, distance_boost=cfg.distance_boost,
+                    cqi_true_t=ep.cqi_true[t] if r_true is not None else None,
+                    enable_repair=True, prev_sum_k=prev_sum, bler_steepness=bler_slope,
+                    rbg_size=cfg.rbg_size,
+                )
+            else:
+                winners = np.argmax((r_bar_prev ** (-alpha_t))[:, None] * r_obs, axis=0)
+                x_tk = np.zeros((K, N), dtype=int)
+                x_tk[winners, rb_arange] = 1
+                _, R_mcs, R_v, _ = compute_mcs_and_video_rate(
+                    x_tk, r_obs, bitrates, rb_bw, r_cqi_true=r_true, bler_steepness=bler_slope
+                )
             R_v_hist[t] = R_v
             win_sum = win_sum + R_v - (R_v_hist[t - W] if t >= W else 0.0)
             cnt_curr = min(t + 1, W)
             Q_curr = _fast_quality_sum(win_sum / cnt_curr, ep.theta_k, ep.beta_k)
 
             # Static alpha_0 = 1.0 (PF) reference Q_t^o (Base Paper Eq. 24)
-            winners_ref = np.argmax((r_bar_ref ** (-1.0))[:, None] * r_obs, axis=0)
-            x_ref = np.zeros((K, N), dtype=int)
-            x_ref[winners_ref, rb_arange] = 1
-            _, _, R_v_ref, _ = compute_mcs_and_video_rate(
-                x_ref, r_obs, bitrates, rb_bw, r_cqi_true=r_true, bler_steepness=bler_slope
-            )
+            if use_c3:
+                prev_sum_ref = R_v_ref_hist[max(0, t - W + 1) : t].sum(axis=0)
+                _, _, _, R_v_ref, _ = inner_layer_bitrate_aware(
+                    ep.cqi_obs[t], r_bar_ref ** (-1.0), ep.distances_2d[t], ep.theta_k, ep.beta_k,
+                    R_v_ref_hist, t, bitrates, rb_bandwidth_mhz=rb_bw, window_size=W,
+                    var_penalty=cfg.var_penalty, distance_boost=cfg.distance_boost,
+                    cqi_true_t=ep.cqi_true[t] if r_true is not None else None,
+                    enable_repair=True, prev_sum_k=prev_sum_ref, bler_steepness=bler_slope,
+                    rbg_size=cfg.rbg_size,
+                )
+            else:
+                winners_ref = np.argmax((r_bar_ref ** (-1.0))[:, None] * r_obs, axis=0)
+                x_ref = np.zeros((K, N), dtype=int)
+                x_ref[winners_ref, rb_arange] = 1
+                _, _, R_v_ref, _ = compute_mcs_and_video_rate(
+                    x_ref, r_obs, bitrates, rb_bw, r_cqi_true=r_true, bler_steepness=bler_slope
+                )
             R_v_ref_hist[t] = R_v_ref
             win_sum_ref = win_sum_ref + R_v_ref - (R_v_ref_hist[t - W] if t >= W else 0.0)
             Q_ref = _fast_quality_sum(win_sum_ref / cnt_curr, ep.theta_k, ep.beta_k)

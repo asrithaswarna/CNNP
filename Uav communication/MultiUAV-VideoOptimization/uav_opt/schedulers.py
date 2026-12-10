@@ -20,12 +20,34 @@ from uav_opt.tables import CQI_SE_TABLE
 from uav_opt.video import compute_video_quality
 
 
+def segment_switch_rate(
+    rv_nom_hist: np.ndarray, bitrates: np.ndarray, seg_ttis: int = 50, tti_ms: float = 1.0, warmup: int = 0
+) -> float:
+    """Encoder bitrate switches per UAV per second at a realistic time scale.
+
+    The per-TTI nominal rate fluctuates with the channel, but a video encoder changes bitrate per
+    segment. Here each UAV's segment bitrate is the ladder rate at or below the segment-mean nominal
+    rate, and a switch is counted when it changes between consecutive segments (default 50 ms).
+    """
+    x = rv_nom_hist[warmup:]
+    n_seg = x.shape[0] // seg_ttis
+    if n_seg < 2:
+        return 0.0
+    seg_mean = x[: n_seg * seg_ttis].reshape(n_seg, seg_ttis, -1).mean(axis=1)
+    ladder = np.concatenate(([0.0], np.sort(np.asarray(bitrates, dtype=float))))
+    idx = np.searchsorted(ladder, seg_mean + 1e-9, side="right") - 1
+    changes = np.sum(idx[1:] != idx[:-1])
+    dur_s = (n_seg - 1) * seg_ttis * tti_ms * 1e-3
+    return float(changes) / (x.shape[1] * dur_s)
+
+
 def evaluate_scheduler(
     ep: ChannelEpisode,
     mode: str,
     cfg: SimConfig,
     *,
     dqn_agent: Optional[BasePaperDQNAgent] = None,
+    dqn_c3_agent: Optional[BasePaperDQNAgent] = None,
     ppo_agent: Optional[Any] = None,
     predictor: Optional[Any] = None,
     bitrates: Optional[np.ndarray] = None,
@@ -186,13 +208,15 @@ def evaluate_scheduler(
             _, Q_ref_tmp, _ = compute_video_quality(R_v_ref_hist, t, W, ep.theta_k, ep.beta_k)
             dqn_reward_prev = float(Q_curr_tmp - Q_ref_tmp)
 
-        elif mode == "Ablation: DQN + C3 Repair":
-            if dqn_agent is None:
-                raise ValueError("dqn_agent must be provided.")
+        elif mode in ("Ablation: DQN + C3 Repair", "DQN (C3-trained) + C3 Repair"):
+            c3_trained = mode.startswith("DQN (C3-trained)")
+            dqn_agent_use = dqn_c3_agent if c3_trained else dqn_agent
+            if dqn_agent_use is None:
+                raise ValueError("dqn_agent (or dqn_c3_agent for the C3-trained mode) must be provided.")
             prev_mcs_vec = R_mcs_hist[t - 1] if t > 0 else np.zeros(K, dtype=float)
-            s_dqn = dqn_agent.build_state(dqn_reward_prev, prev_mcs_vec, dqn_alpha_prev)
-            a_idx = dqn_agent.select_action(s_dqn, training=False)
-            alpha_t = float(dqn_agent.alpha_grid[a_idx])
+            s_dqn = dqn_agent_use.build_state(dqn_reward_prev, prev_mcs_vec, dqn_alpha_prev)
+            a_idx = dqn_agent_use.select_action(s_dqn, training=False)
+            alpha_t = float(dqn_agent_use.alpha_grid[a_idx])
             dqn_alpha_prev = alpha_t
             alpha_hist[t] = alpha_t
             weights = r_bar_prev ** (-alpha_t)
@@ -212,6 +236,29 @@ def evaluate_scheduler(
                 rbg_size=cfg.rbg_size,
             )
             dqn_reward_prev = float(Q_t_hist[t - 1]) if t > 0 else 0.0
+
+        elif mode in ("PF + C3 Repair", "RR + C3 Repair"):
+            # Same repair step as DQN+C3, but with a fixed non-learning allocation rule (fair baseline)
+            is_rr = mode.startswith("RR")
+            weights = np.ones(K, dtype=float) if is_rr else r_bar_prev ** (-1.0)
+            rr_owner = (t * N + np.arange(N)) % K if is_rr else None
+            alpha_hist[t] = -1.0 if is_rr else 1.0
+            x_tk, _, R_mcs, R_v, bler = inner_layer_bitrate_aware(
+                ep.cqi_obs[t], weights, ep.distances_2d[t], ep.theta_k, ep.beta_k,
+                R_v_hist, t, bt_grid, rb_bandwidth_mhz=cfg.rb_bandwidth_mhz,
+                window_size=cfg.window_size_t0, var_penalty=cfg.var_penalty,
+                distance_boost=cfg.distance_boost, pred_cqi_mean=None,
+                cqi_true_t=use_true_cqi[t] if use_true_cqi is not None else None,
+                enable_repair=True, prev_sum_k=win_prev_sum,
+                bler_steepness=cfg.bler_steepness,
+                uplink_power_cap=use_cap,
+                power_ref_rbs=cfg.power_ref_rbs,
+                eesm_mcs=use_eesm,
+                eesm_beta=cfg.eesm_beta,
+                olla_offsets=olla_off,
+                rbg_size=cfg.rbg_size,
+                init_owner=rr_owner,
+            )
 
         elif mode in (
             "Proposed (C1-C5)",
@@ -321,5 +368,6 @@ def evaluate_scheduler(
         "mean_buffer_pkts": mean_buf_pkts,
         "harq_drop_rate": harq_drop_rate,
         "switches_per_sec": switches_per_sec,
+        "switches_per_sec_seg": segment_switch_rate(rv_nom_hist, bt_grid, cfg.switch_segment_ttis, cfg.tti_duration_ms, w),
         "ms_per_tti": t_sched_total / max(T, 1),
     }
