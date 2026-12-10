@@ -46,6 +46,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--bandwidth-mhz", type=float, default=10.0, help="System bandwidth in MHz.")
     parser.add_argument("--steps", type=int, default=None, help="TTIs per evaluation episode (1 TTI = 1 ms).")
     parser.add_argument("--episodes", type=int, default=None, help="Training episodes override.")
+    parser.add_argument("--training-seeds", type=int, default=None, help="Independent Phase 4 agent-training runs (default: 1 in --fast, otherwise 3).")
     parser.add_argument("--cqi-delay", type=int, default=2, help="CQI feedback reporting delay in TTIs (a2g).")
     # Extension C1-C5 ablation switches
     parser.add_argument("--rl-algo", choices=("ppo", "sac", "td3", "ddpg"), default="ppo", help="C1 continuous-alpha RL algorithm.")
@@ -104,6 +105,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.num_uavs <= 0 or args.total_rbs <= 0:
         print("Error: num-uavs and total-rbs must be positive.", file=sys.stderr)
         return 1
+    if args.training_seeds is not None and args.training_seeds <= 0:
+        print("Error: training-seeds must be positive.", file=sys.stderr)
+        return 1
 
     t_pipeline_start = time.perf_counter()
     run_id = args.run_id or f"{args.scenario}_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
@@ -118,7 +122,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         eval_steps = 1000 if args.steps is None else args.steps
         ppo_eps = 45
     else:
-        dqn_eps = 45 if args.episodes is None else args.episodes
+        dqn_eps = (1000 if args.phase == "4" else 45) if args.episodes is None else args.episodes
         ppo_eps = 1500 if args.episodes is None else args.episodes
         dqn_steps = 100
         eval_steps = 300 if args.steps is None else args.steps
@@ -151,8 +155,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         eesm_mcs=not args.no_eesm,
         olla_enabled=not args.no_olla,
     )
+    phase4_training_runs = args.training_seeds or (1 if args.fast else 3)
     set_global_seed(cfg.master_seed)
-    cfg_path = save_config_json(cfg, run_dir, extra={"phase": args.phase, "fast": args.fast})
+    cfg_path = save_config_json(
+        cfg, run_dir,
+        extra={"phase": args.phase, "fast": args.fast, "phase4_training_runs": phase4_training_runs},
+    )
     print_banner(cfg)
     print(f"  * Run Directory    : {run_dir.resolve()} (config logged to {cfg_path.name})")
 
@@ -161,14 +169,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.phase == "4":
-        print(f"\n[Phase 4] Running Full Multi-Seed Evaluation, Sweeps & Ablations ({len(cfg.eval_seeds)} seeds)...")
-        p4 = run_phase4_evaluation(cfg, output_dir=run_dir, seed=cfg.master_seed, fast=args.fast)
+        print(f"\n[Phase 4] Evaluation over {phase4_training_runs} independent training runs x {len(cfg.eval_seeds)} channel seeds...")
+        p4 = run_phase4_evaluation(
+            cfg, output_dir=run_dir, seed=cfg.master_seed, fast=args.fast,
+            training_runs=phase4_training_runs,
+        )
         print("\n" + "=" * 104)
-        print(f" PHASE 4 MAIN BENCHMARK (Mean +/- 95% CI across {len(cfg.eval_seeds)} seeds)")
+        print(f" PHASE 4 MAIN BENCHMARK (95% CI across {phase4_training_runs} training runs; {len(cfg.eval_seeds)} channel seeds/run)")
         print("=" * 104)
         print(p4["main_df"].round(3).to_string(index=False))
         print("\n" + "=" * 104)
-        print(" PHASE 4 ABLATION TABLE (Identical Channel & Link Adaptation)")
+        print(f" PHASE 4 ABLATION TABLE ({phase4_training_runs} training runs x {len(cfg.eval_seeds)} channel seeds)")
         print("=" * 104)
         print(p4["ablation_df"].round(3).to_string(index=False))
         print("\n  (DP / Lagrangian gap analysis: python -m uav_opt.experiments.sensitivity gap)")

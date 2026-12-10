@@ -19,6 +19,11 @@ from uav_opt.metrics import jain_fairness_index
 from uav_opt.video import compute_video_quality
 
 
+# Per-UAV state layout: CQI, trend, predicted CQI, R_bar, RB share,
+# distance, elevation, theta, beta, total RBs. Shared by PPO, SAC, TD3, and DDPG.
+STATE_FEAT_DIM = 10
+
+
 class RunningNorm:
     """Welford online mean/std normalizer for rewards."""
 
@@ -70,7 +75,7 @@ class AttentionActorCritic(nn.Module):
 
     def __init__(
         self,
-        feat_dim: int = 9,
+        feat_dim: int = STATE_FEAT_DIM,
         embed_dim: int = 32,
         num_heads: int = 4,
         alpha_max: float = 2.0,
@@ -125,7 +130,7 @@ class AttentionPPOAgent:
     def __init__(self, cfg: SimConfig, seed: int = 42) -> None:
         self.cfg = cfg
         self.net = AttentionActorCritic(
-            feat_dim=9,
+            feat_dim=STATE_FEAT_DIM,
             embed_dim=cfg.ppo_embed_dim,
             num_heads=cfg.ppo_num_heads,
             alpha_max=cfg.ppo_alpha_max,
@@ -135,6 +140,7 @@ class AttentionPPOAgent:
         self.optimizer = torch.optim.Adam(self.net.parameters(), lr=cfg.ppo_lr)
         self.reward_norm = RunningNorm()
         self.lambda_outage = float(cfg.ppo_outage_penalty)
+        self.lambda_quality = 0.0
 
     @staticmethod
     def build_uav_state(
@@ -147,10 +153,14 @@ class AttentionPPOAgent:
         obs_mean_t: Optional[np.ndarray] = None,
         obs_mean_prev: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        """Construct (K, 9) permutation-invariant per-UAV state matrix."""
+        """Construct the (K, 10) permutation-invariant per-UAV state matrix.
+
+        Columns are mean CQI, CQI trend, predicted CQI, recent bitrate, last RB share,
+        distance, elevation, video-class theta, video-class beta, and total RB count.
+        """
         K = ep.cqi_obs.shape[1]
         obs_cqi = (np.mean(ep.cqi_obs[t], axis=1) / 15.0) if obs_mean_t is None else obs_mean_t
-        state = np.empty((K, 9), dtype=np.float32)
+        state = np.empty((K, STATE_FEAT_DIM), dtype=np.float32)
         state[:, 0] = obs_cqi
         if t > 0:
             prev_m = (np.mean(ep.cqi_obs[t - 1], axis=1) / 15.0) if obs_mean_prev is None else obs_mean_prev
@@ -163,7 +173,8 @@ class AttentionPPOAgent:
         state[:, 5] = ep.distances_2d[t] * (1.0 / 1600.0)
         state[:, 6] = ep.elev_rad[t] * (2.0 / math.pi)
         state[:, 7] = ep.theta_k * (1.0 / 1.2)
-        state[:, 8] = N / 106.0
+        state[:, 8] = ep.beta_k * (1.0 / 200.0)
+        state[:, 9] = N / 106.0
         return state
 
     def act(self, state_np: np.ndarray, deterministic: bool = False) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -278,6 +289,7 @@ def train_attention_ppo(
         ep_reward = 0.0
         ep_alphas = []
         ep_outages = []
+        ep_shortfalls = []
 
         for t in range(T):
             st = max(0, t - cfg.window_size_t0)
@@ -358,13 +370,17 @@ def train_attention_ppo(
 
             outage_k = (R_v <= 0.0).astype(float)
             outage_ref = (R_v_ref <= 0.0).astype(float)
+            shortfall = np.maximum(cfg.min_quality_threshold - Q_tk, 0.0)
+            shortfall_ref = np.maximum(cfg.min_quality_threshold - Q_tk_ref, 0.0)
             ep_outages.append(float(np.mean(outage_k)))
+            ep_shortfalls.append(float(np.mean(shortfall)))
             jfi = jain_fairness_index(Q_tk)
             jfi_ref = jain_fairness_index(Q_tk_ref)
             r_vec = (
                 ((Q_t - Q_t_ref) / K) * 2.0
-                + 0.25 * (jfi - jfi_ref)
+                + cfg.ppo_fairness_bonus * (jfi - jfi_ref)
                 - 0.20 * agent.lambda_outage * (outage_k - outage_ref)
+                - 0.20 * agent.lambda_quality * (shortfall - shortfall_ref)
             )
             ep_reward += float(np.mean(r_vec))
             trajectory.append(
@@ -384,11 +400,13 @@ def train_attention_ppo(
         )
         _, _, _, last_val = agent.act(state_end, deterministic=True)
         p_loss, v_loss = agent.update(trajectory, last_val=last_val)
-        # C4: Gentle bounded dual ascent on outage multiplier
+        # C4: online dual ascent on outage and minimum-quality multipliers
         mean_ep_outage = float(np.mean(ep_outages))
+        mean_shortfall = float(np.mean(ep_shortfalls)) if ep_shortfalls else 0.0
         agent.lambda_outage = float(
-            np.clip(agent.lambda_outage + 0.02 * (mean_ep_outage - 0.25), 0.2, 1.5)
+            np.clip(agent.lambda_outage + cfg.lagrangian_lr * (mean_ep_outage - cfg.outage_target), 0.05, 4.0)
         )
+        agent.lambda_quality = float(np.clip(agent.lambda_quality + cfg.lagrangian_lr * mean_shortfall, 0.0, 4.0))
 
         alpha_arr = np.asarray(ep_alphas)
         records.append(
@@ -401,6 +419,7 @@ def train_attention_ppo(
                 "ppo_alpha_close": float(np.mean(alpha_arr[:, : max(1, K // 4)])),
                 "ppo_alpha_edge": float(np.mean(alpha_arr[:, -max(1, K // 4) :])),
                 "lambda_outage": agent.lambda_outage,
+                "lambda_quality": agent.lambda_quality,
             }
         )
 

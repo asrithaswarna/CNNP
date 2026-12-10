@@ -287,7 +287,7 @@ def test_c1_c2_sac_td3_transformer_smoke() -> None:
 
     # Plain MLP and scalar-alpha variants
     import torch
-    x = torch.randn(2, 6, 9)
+    x = torch.randn(2, 6, 10)
     net_mlp = AttentionActorCritic(use_attention=False, scalar_alpha=True)
     mu, std, val = net_mlp(x)
     assert mu.shape == (2, 6)
@@ -296,8 +296,8 @@ def test_c1_c2_sac_td3_transformer_smoke() -> None:
     sac_ag, sac_h = train_offpolicy_agent(cfg, algo="sac", predictor=pred, seed=42)
     td3_ag, td3_h = train_offpolicy_agent(cfg, algo="td3", predictor=pred, seed=42)
     assert len(sac_h) == 2 and len(td3_h) == 2
-    assert sac_ag.act(np.zeros((6, 9), dtype=np.float32), deterministic=True)[0].shape == (6,)
-    assert td3_ag.act(np.zeros((6, 9), dtype=np.float32), deterministic=True)[0].shape == (6,)
+    assert sac_ag.act(np.zeros((6, 10), dtype=np.float32), deterministic=True)[0].shape == (6,)
+    assert td3_ag.act(np.zeros((6, 10), dtype=np.float32), deterministic=True)[0].shape == (6,)
 
 
 def test_segment_switch_rate_counts_segment_changes() -> None:

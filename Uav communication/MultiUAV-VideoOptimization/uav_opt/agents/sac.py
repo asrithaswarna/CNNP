@@ -9,7 +9,7 @@ import pandas as pd
 import torch
 from torch import nn
 
-from uav_opt.agents.ppo import AttentionPPOAgent
+from uav_opt.agents.ppo import AttentionPPOAgent, STATE_FEAT_DIM
 from uav_opt.agents.predictor import predict_cqi_sequence
 from uav_opt.channel_a2g import LAWNChannelSimulator
 from uav_opt.config import SimConfig, set_global_seed
@@ -22,7 +22,7 @@ from uav_opt.video import compute_video_quality
 class PerUAVActor(nn.Module):
     """Permutation-invariant per-UAV continuous actor outputting alpha in [0, alpha_max]."""
 
-    def __init__(self, feat_dim: int = 9, hidden_dim: int = 64, alpha_max: float = 2.0, stochastic: bool = True) -> None:
+    def __init__(self, feat_dim: int = STATE_FEAT_DIM, hidden_dim: int = 64, alpha_max: float = 2.0, stochastic: bool = True) -> None:
         super().__init__()
         self.alpha_max = alpha_max
         self.stochastic = stochastic
@@ -59,7 +59,7 @@ class PerUAVActor(nn.Module):
 class TwinQCritic(nn.Module):
     """Twin Q-networks for per-UAV (state, alpha) evaluation."""
 
-    def __init__(self, feat_dim: int = 9, hidden_dim: int = 64) -> None:
+    def __init__(self, feat_dim: int = STATE_FEAT_DIM, hidden_dim: int = 64) -> None:
         super().__init__()
         self.q1 = nn.Sequential(nn.Linear(feat_dim + 1, hidden_dim), nn.ReLU(), nn.Linear(hidden_dim, hidden_dim), nn.ReLU(), nn.Linear(hidden_dim, 1))
         self.q2 = nn.Sequential(nn.Linear(feat_dim + 1, hidden_dim), nn.ReLU(), nn.Linear(hidden_dim, hidden_dim), nn.ReLU(), nn.Linear(hidden_dim, 1))
@@ -75,9 +75,9 @@ class _OffPolicyBase:
     def __init__(self, cfg: SimConfig, seed: int = 42, stochastic: bool = True) -> None:
         self.cfg = cfg
         self.rng = np.random.default_rng(seed)
-        self.actor = PerUAVActor(9, 64, cfg.ppo_alpha_max, stochastic=stochastic)
-        self.critic = TwinQCritic(9, 64)
-        self.critic_target = TwinQCritic(9, 64)
+        self.actor = PerUAVActor(STATE_FEAT_DIM, 64, cfg.ppo_alpha_max, stochastic=stochastic)
+        self.critic = TwinQCritic(STATE_FEAT_DIM, 64)
+        self.critic_target = TwinQCritic(STATE_FEAT_DIM, 64)
         self.critic_target.load_state_dict(self.critic.state_dict())
         self.actor_opt = torch.optim.Adam(self.actor.parameters(), lr=1e-3)
         self.critic_opt = torch.optim.Adam(self.critic.parameters(), lr=1e-3)
@@ -154,7 +154,7 @@ class TD3Agent(_OffPolicyBase):
 
     def __init__(self, cfg: SimConfig, seed: int = 42, policy_noise: float = 0.15) -> None:
         super().__init__(cfg, seed=seed, stochastic=False)
-        self.actor_target = PerUAVActor(9, 64, cfg.ppo_alpha_max, stochastic=False)
+        self.actor_target = PerUAVActor(STATE_FEAT_DIM, 64, cfg.ppo_alpha_max, stochastic=False)
         self.actor_target.load_state_dict(self.actor.state_dict())
         self.policy_noise = policy_noise
         self.step_count = 0
@@ -210,7 +210,7 @@ class DDPGAgent(_OffPolicyBase):
 
     def __init__(self, cfg: SimConfig, seed: int = 42, noise_std: float = 0.15) -> None:
         super().__init__(cfg, seed=seed, stochastic=False)
-        self.actor_target = PerUAVActor(9, 64, cfg.ppo_alpha_max, stochastic=False)
+        self.actor_target = PerUAVActor(STATE_FEAT_DIM, 64, cfg.ppo_alpha_max, stochastic=False)
         self.actor_target.load_state_dict(self.actor.state_dict())
         self.noise_std = noise_std
 

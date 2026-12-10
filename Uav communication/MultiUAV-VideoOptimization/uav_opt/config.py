@@ -110,6 +110,7 @@ class SimConfig:
     # --- C2: Channel Predictor Switch ---
     use_predictor: bool = True             # C2 on/off switch
     predictor_type: str = "lstm"           # "lstm" or "transformer"
+    predictor_horizon: int = 3             # P: future TTIs predicted from the last H reports
     predictor_in_weights: bool = True      # Feed predictions into inner-layer weights
 
     # --- C3: Bitrate-Aware Inner Layer Hyperparameters ---

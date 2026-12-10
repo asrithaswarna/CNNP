@@ -41,12 +41,20 @@ python -m pytest -q            # expect: 17 passed
 | HARQ on / off | `python -m uav_opt.experiments.sensitivity harq --scenario a2g` | about 1 min |
 | One-step gap to the DP bound | `python -m uav_opt.experiments.sensitivity gap` | seconds |
 | Quick smoke test | `python main.py --scenario a2g --phase 3 --fast --no-show` | about 30 s |
+| Phase 4 integration run | `python main.py --scenario a2g --phase 4 --fast --no-show --run-id p4_fast` | shortened; one training seed |
+| Phase 4 journal evaluation | `python main.py --scenario a2g --phase 4 --training-seeds 5 --no-show --run-id p4_journal` | several hours |
 
 Do not combine `--fast` with `--episodes`: `--fast` overrides it. Results go to `results/<run-id>/` (git-ignored), and `config.json` is written next to every run.
+
+Phase 4 uses 1 independent training run in `--fast` mode and 3 by default otherwise; use `--training-seeds 5` for the recommended journal analysis. Each training run gets a separate seed, while all models are evaluated on the same 10 fixed channel seeds. Confidence intervals in the main and ablation tables are calculated across independent training runs after averaging their channel-seed results. Raw run-level CSVs are retained. The full A2G DQN baseline uses 1,000 episodes x 100 TTIs by default in Phase 4; `--episodes` can override this for controlled experiments. A fast run is only an integration check and should not be used as publication evidence.
+
+The Phase 4 ablations retrain PPO with prediction, repair, content-aware quality, OLLA, or EESM disabled as appropriate. The paired comparison table reports tests across training-run means (unadjusted p-values); with only 3 runs these estimates are preliminary, so prefer 5 or more independent training seeds before making journal claims. Synthetic video-class parameters remain a stated modeling assumption until real footage is fitted.
 
 Evaluation uses 10 fixed channel seeds (42, 101, 202, 303, 404, 505, 606, 707, 808, 909). `significance_paired.csv` gives paired differences with 95 percent intervals over the same seeds.
 
 ## 4. Results
+
+The tables below are previously recorded results from earlier runs, not results regenerated under the updated Phase 4 protocol. Rerun Phase 4 after code changes before using any values in a manuscript. The new Phase 4 protocol reports confidence intervals across independent training runs; one-run fast mode has no valid training-seed confidence interval and is for pipeline checking only.
 
 ### 4.1 Paper scenario (error-free channel, 2000 x 2000 DQN, 10 seeds)
 
