@@ -58,6 +58,10 @@ def run_multi_seed_benchmark(
         "Ablation: DQN + C3 Repair",
         "PF + C3 Repair",
         "RR + C3 Repair",
+        # Same inner layer (variance filter, distance boost) with the repair stages switched off:
+        # the difference to the rows above is the gain of the repair step alone.
+        "PF + Filter (No Repair)",
+        "RR + Filter (No Repair)",
     ]
     if dqn_c3_agent is not None:
         modes.append("DQN (C3-trained) + C3 Repair")

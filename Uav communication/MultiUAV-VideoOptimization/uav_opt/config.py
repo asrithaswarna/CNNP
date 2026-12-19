@@ -42,6 +42,7 @@ class SimConfig:
     harq_max_retx: int = 3                 # Max HARQ retransmissions
     harq_rtt_ttis: int = 4                 # HARQ round-trip time (TTIs)
     harq_chase_gain: float = 0.5           # Chase-combining BLER reduction per retx
+    harq_uses_rbs: bool = True             # Retransmissions occupy RBs (False = free retransmissions, optimistic)
     cqi_delay_ttis: int = 2                # CQI feedback reporting delay tau (TTIs)
     cqi_est_error_std: float = 0.45        # CQI estimation noise std (CQI units)
     bler_steepness: float = 4.5            # Logistic BLER slope when R^{MCS} > R^{CQI,true}
@@ -89,10 +90,9 @@ class SimConfig:
     paper_dq_common_probs: Tuple[float, float, float] = (0.20, 0.60, 0.20)  # P(-1, 0, +1)
 
     # --- C1 + C2: Proposed Per-UAV Attention PPO / SAC / TD3 Hyperparameters ---
-    rl_algo: str = "ppo"                   # "ppo", "sac", or "td3"
+    rl_algo: str = "ppo"                   # Continuous-alpha learner used by main.py: "ppo", "sac", "td3" or "ddpg"
     use_attention: bool = True             # C1 ablation: True (Attention) vs False (MLP)
     ppo_scalar_alpha: bool = False         # C1 baseline: scalar alpha_t instead of per-UAV
-    ppo_reward_norm: bool = True           # Running reward normalization
     ppo_embed_dim: int = 32                # Shared UAV encoder & attention width
     ppo_num_heads: int = 4                 # Multi-head self-attention heads
     ppo_alpha_max: float = 2.0             # Continuous action bound alpha_{t,k} in [0, alpha_max]
@@ -100,12 +100,12 @@ class SimConfig:
     ppo_gamma: float = 0.95                # Discount factor
     ppo_gae_lambda: float = 0.90           # Generalized Advantage Estimation (GAE)
     ppo_clip_eps: float = 0.20             # PPO surrogate clipping epsilon
-    ppo_entropy_coef: float = 0.015        # Exploration entropy bonus
+    ppo_entropy_coef: float = 0.003        # Exploration entropy bonus (0.015 kept alpha near 1.8)
     ppo_epochs: int = 4                    # Gradient epochs per rollout episode
     ppo_episodes: int = 1500               # Domain-randomized training episodes (>=1500)
     ppo_episode_steps: int = 120           # TTIs per PPO rollout
-    ppo_outage_penalty: float = 1.25       # Initial Lagrangian outage penalty weight
-    ppo_fairness_bonus: float = 0.25       # Jain's fairness reward weight
+    ppo_outage_penalty: float = 0.2        # Initial Lagrangian outage penalty weight (1.25 over-penalised outage)
+    ppo_fairness_bonus: float = 1.0        # Jain's fairness reward weight
 
     # --- C2: Channel Predictor Switch ---
     use_predictor: bool = True             # C2 on/off switch
@@ -122,7 +122,8 @@ class SimConfig:
 
     # --- C4: Outage / Minimum-Quality Lagrangian Constraint ---
     outage_target: float = 0.10            # Target fleet outage ratio
-    lagrangian_lr: float = 0.05            # Online dual ascent step size for lambda_outage
+    lagrangian_lr: float = 0.05            # Online dual ascent step size (lambda_outage and lambda_quality)
+    shortfall_target: float = 0.02         # Tolerated mean per-UAV shortfall below Q_min (dual ascent set point)
     min_quality_threshold: float = 0.5     # Minimum quality threshold Q_min per UAV
 
     # --- C5: Link Adaptation (EESM + OLLA) ---

@@ -170,34 +170,41 @@ class HARQTracker:
         self.chase_gain = chase_gain
         self.tti_ms = tti_ms
         self.rng = np.random.default_rng(seed)
-        # Each entry: [due_t, retx_count, rate_mbps, base_bler, tx_t]
-        self.queues: List[List[Tuple[int, int, float, float, int]]] = [[] for _ in range(num_uavs)]
+        # Each entry: [due_t, retx_count, rate_mbps, base_bler, tx_t, rbs_used]
+        self.queues: List[List[Tuple[int, int, float, float, int, int]]] = [[] for _ in range(num_uavs)]
         self.latencies_ms: List[float] = []
         self.buffer_counts: List[int] = []
         self.total_tx = 0
         self.total_drops = 0
 
-    def step(self, t: int, r_v_nom: np.ndarray, bler: np.ndarray) -> np.ndarray:
-        """Advance HARQ by one TTI; returns effective delivered bitrate per UAV."""
+    def due_rbs(self, t: int) -> int:
+        """RBs needed at TTI t by retransmissions due now (each repeats its block's original RB count)."""
+        return int(sum(rbs for q in self.queues for due_t, _, _, _, _, rbs in q if due_t == t))
+
+    def step(self, t: int, r_v_nom: np.ndarray, bler: np.ndarray, rbs: Optional[np.ndarray] = None) -> np.ndarray:
+        """Advance HARQ by one TTI; returns effective delivered bitrate per UAV.
+
+        `rbs` is the number of RBs each UAV's new block used this TTI; a retransmission re-uses that count.
+        """
         delivered = np.zeros(self.K, dtype=float)
         draws = self.rng.random(self.K)
 
         for k in range(self.K):
             # 1. Process due HARQ retransmissions
             if self.queues[k]:
-                remaining: List[Tuple[int, int, float, float, int]] = []
-                for due_t, retx, rate, base_bl, tx_t in self.queues[k]:
+                remaining: List[Tuple[int, int, float, float, int, int]] = []
+                for due_t, retx, rate, base_bl, tx_t, n_rb in self.queues[k]:
                     if due_t == t:
                         eff_bl = base_bl * (self.chase_gain ** retx)
                         if self.rng.random() >= eff_bl:
                             delivered[k] += rate
                             self.latencies_ms.append((t - tx_t + 1) * self.tti_ms)
                         elif retx < self.max_retx:
-                            remaining.append((t + self.rtt_ttis, retx + 1, rate, base_bl, tx_t))
+                            remaining.append((t + self.rtt_ttis, retx + 1, rate, base_bl, tx_t, n_rb))
                         else:
                             self.total_drops += 1
                     else:
-                        remaining.append((due_t, retx, rate, base_bl, tx_t))
+                        remaining.append((due_t, retx, rate, base_bl, tx_t, n_rb))
                 self.queues[k] = remaining
 
             # 2. New packet transmission at TTI t
@@ -209,7 +216,7 @@ class HARQTracker:
                     delivered[k] += rv
                     self.latencies_ms.append(self.tti_ms)
                 else:
-                    self.queues[k].append((t + self.rtt_ttis, 1, rv, bl, t))
+                    self.queues[k].append((t + self.rtt_ttis, 1, rv, bl, t, int(rbs[k]) if rbs is not None else 0))
 
         self.buffer_counts.append(sum(len(q) for q in self.queues))
         return delivered

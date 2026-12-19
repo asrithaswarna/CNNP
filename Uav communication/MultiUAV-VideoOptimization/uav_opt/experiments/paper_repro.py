@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -33,6 +34,7 @@ def run_paper_reproduction(
     modes = ["Base Paper (DQN)", "Proportional Fair (PF)", "Round Robin (RR)", "Best-CQI"]
     # Extra rows (not part of the paper): the same C3 repair applied to each allocator
     modes += ["Ablation: DQN + C3 Repair", "PF + C3 Repair", "RR + C3 Repair"]
+    modes += ["PF + Filter (No Repair)", "RR + Filter (No Repair)"]  # isolates the repair step from the filter/boost
 
     # 1. Train Base Paper DQN (Fig. 7)
     dqn_agent, dqn_hist = train_base_dqn(cfg, seed=seed)
@@ -191,12 +193,18 @@ def run_paper_reproduction(
     q_bc = q_map["Best-CQI"]
     gain_over_pf_pct = (q_dqn / q_pf - 1.0) * 100.0 if q_pf > 0 else 0.0
 
+    # The base paper reports an average quality gain of up to 12.02% over the benchmarks.
+    paper_gain_pct = 12.02
     acceptance = {
         "order_dqn_gt_pf_gt_rr_gt_bestcqi": bool(q_dqn > q_pf > q_rr > q_bc),
         "bestcqi_highest_sum_rate": bool(r_map["Best-CQI"] == max(r_map.values())),
         "bestcqi_lowest_quality": bool(q_bc == min(q_map.values())),
         "dqn_gain_over_pf_pct": float(gain_over_pf_pct),
+        "paper_reported_gain_pct": paper_gain_pct,
+        "dqn_gain_within_3pp_of_paper": bool(abs(gain_over_pf_pct - paper_gain_pct) <= 3.0),
     }
+    with open(output_dir / "paper_acceptance.json", "w", encoding="utf-8") as fh:
+        json.dump(acceptance, fh, indent=2)
 
     return {
         "dqn_agent": dqn_agent,

@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict, replace
+import hashlib
+import json
 import math
+import os
+import pickle
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -173,12 +178,144 @@ def _extract_row(res: Dict[str, Any], w: int, extra: Dict[str, Any]) -> Dict[str
     return row
 
 
+def _n_params(module: Any) -> int:
+    return int(sum(p.numel() for p in module.parameters()))
+
+
+def _complexity_table(cfg: SimConfig, bank: Dict[str, Any], sim: LAWNChannelSimulator, T: int, w: int) -> pd.DataFrame:
+    """Parameters, decision-time and per-UAV signalling of each scheduler (K = cfg.num_uavs, one TTI).
+
+    Signalling counts what the base station must send per TTI beyond the common CQI reports:
+    the per-UAV priority exponent is computed at the base station, so it needs no extra uplink.
+    """
+    K = cfg.num_uavs
+    ep = sim.generate(K=K, N=cfg.total_rbs, T=T, seed=cfg.eval_seeds[0])
+    dqn = bank["dqn"]
+    rows: List[Dict[str, Any]] = []
+    specs = (
+        ("Proportional Fair (PF)", "Proportional Fair (PF)", {}, 0, "none", "O(K N)"),
+        ("Round Robin (RR)", "Round Robin (RR)", {}, 0, "none", "O(K N)"),
+        ("PF + C3 Repair", "PF + C3 Repair", {}, 0, "none", "O(K N + K F B)"),
+        ("Base Paper (DQN)", "Base Paper (DQN)", {"dqn_agent": dqn}, _n_params(dqn.policy_net), "1 scalar alpha", "O(K N + H^2)"),
+        ("DQN + C3 Repair", "Ablation: DQN + C3 Repair", {"dqn_agent": dqn}, _n_params(dqn.policy_net), "1 scalar alpha", "O(K N + K F B + H^2)"),
+        ("Proposed (Attention-PPO)", "Proposed (C1-C5)", {"ppo_agent": bank["ppo"], "predictor": bank["predictor"]},
+         _n_params(bank["ppo"].net) + _n_params(bank["predictor"]), "K alphas", "O(K N + K F B + K^2 d)"),
+        ("Scalar-Alpha PPO", "Proposed (C1-C5)", {"ppo_agent": bank["scalar"], "predictor": bank["predictor"]},
+         _n_params(bank["scalar"].net) + _n_params(bank["predictor"]), "1 scalar alpha", "O(K N + K F B + K^2 d)"),
+    )
+    for label, mode, kw, n_par, sig, big_o in specs:
+        res = evaluate_scheduler(ep, mode, cfg, **kw)
+        rows.append({
+            "scheduler": label, "K": K, "N": cfg.total_rbs, "parameters": n_par,
+            "ms_per_tti": float(res["ms_per_tti"]), "downlink_signalling": sig, "asymptotic_cost": big_o,
+        })
+    return pd.DataFrame(rows)
+
+
+def _ppo_variant_cfgs(cfg: SimConfig) -> Dict[str, Tuple[SimConfig, bool]]:
+    """PPO variants trained per run: name -> (config, uses_predictor)."""
+    return {
+        "ppo": (cfg, True),
+        "scalar": (replace(cfg, ppo_scalar_alpha=True), True),
+        "mlp": (replace(cfg, use_attention=False), True),
+        "no_predictor": (replace(cfg, use_predictor=False), False),
+        "no_repair": (replace(cfg, enable_repair=False), True),
+        "no_content": (replace(cfg, content_aware=False), True),
+        "no_olla": (replace(cfg, olla_enabled=False), True),
+        "no_eesm": (replace(cfg, eesm_mcs=False), True),
+    }
+
+
+def _ckpt_call(ckpt: Optional[Path], key: str, fn: Any, *args: Any) -> Any:
+    """Return the cached result of fn(*args) from `ckpt/key.pkl`, or compute it and save it atomically."""
+    if ckpt is None:
+        return fn(*args)
+    path = ckpt / f"{key}.pkl"
+    if path.exists():
+        with open(path, "rb") as fh:
+            return pickle.load(fh)
+    result = fn(*args)
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "wb") as fh:
+        pickle.dump(result, fh)
+    os.replace(tmp, path)
+    return result
+
+
+def _train_stage1(cfg: SimConfig, train_seed: int, ckpt: Optional[Path] = None) -> Dict[str, Any]:
+    return _ckpt_call(ckpt, f"stage1_{train_seed}", _train_stage1_impl, cfg, train_seed)
+
+
+def _train_stage1_impl(cfg: SimConfig, train_seed: int) -> Dict[str, Any]:
+    import torch
+    torch.set_num_threads(1)
+
+    predictor, pred_stats = train_cqi_predictor(cfg, seed=train_seed)
+    dqn_agent, dqn_hist = train_base_dqn(cfg, seed=train_seed)
+    return {"predictor": predictor, "pred_stats": pred_stats, "dqn": dqn_agent, "dqn_hist": dqn_hist}
+
+
+def _train_stage2(cfg: SimConfig, train_seed: int, name: str, predictor: Any, ckpt: Optional[Path] = None) -> Tuple[Any, Any]:
+    return _ckpt_call(ckpt, f"stage2_{train_seed}_{name}", _train_stage2_impl, cfg, train_seed, name, predictor)
+
+
+def _train_stage2_impl(cfg: SimConfig, train_seed: int, name: str, predictor: Any) -> Tuple[Any, Any]:
+    """Train one learner (a PPO variant or an off-policy algorithm) for one training seed."""
+    import torch
+    torch.set_num_threads(1)
+    if name in ("sac", "td3", "ddpg"):
+        return train_offpolicy_agent(cfg, algo=name, predictor=predictor, seed=train_seed)
+    v_cfg, uses_pred = _ppo_variant_cfgs(cfg)[name]
+    return train_attention_ppo(v_cfg, predictor=predictor if uses_pred else None, seed=train_seed)
+
+
+def _train_model_banks(
+    cfg: SimConfig, seed: int, training_runs: int, workers: int, ckpt: Optional[Path] = None
+) -> List[Dict[str, Any]]:
+    """Train all learners for every training seed, in parallel across processes when workers > 1.
+
+    Each task is seeded exactly as in the sequential loop, so results do not depend on `workers`.
+    With `ckpt`, every finished model is saved at once, and a rerun skips the models already saved.
+    """
+    train_seeds = [seed + i * 10007 for i in range(training_runs)]
+    names = list(_ppo_variant_cfgs(cfg)) + ["sac", "td3", "ddpg"]
+    pool = ProcessPoolExecutor(max_workers=workers) if workers > 1 else None
+    try:
+        if pool is None:
+            stage1 = [_train_stage1(cfg, s, ckpt) for s in train_seeds]
+        else:
+            stage1 = [f.result() for f in [pool.submit(_train_stage1, cfg, s, ckpt) for s in train_seeds]]
+        if pool is None:
+            stage2 = [{n: _train_stage2(cfg, s, n, st["predictor"], ckpt) for n in names} for s, st in zip(train_seeds, stage1)]
+        else:
+            futs = [
+                {n: pool.submit(_train_stage2, cfg, s, n, st["predictor"], ckpt) for n in names}
+                for s, st in zip(train_seeds, stage1)
+            ]
+            stage2 = [{n: f.result() for n, f in d.items()} for d in futs]
+    finally:
+        if pool is not None:
+            pool.shutdown()
+
+    banks: List[Dict[str, Any]] = []
+    for s, st, tr in zip(train_seeds, stage1, stage2):
+        bank = {"training_seed": s, **st}
+        for n, (agent, hist) in tr.items():
+            bank[n] = agent
+            if n in ("ppo", "sac", "td3", "ddpg"):
+                bank[f"{n}_hist"] = hist
+        banks.append(bank)
+    return banks
+
+
 def run_phase4_evaluation(
     cfg: SimConfig,
     output_dir: Path,
     seed: int = 42,
     fast: bool = False,
     training_runs: int = 3,
+    workers: Optional[int] = None,
+    resume: bool = False,
 ) -> Dict[str, Any]:
     """Run complete Phase 4 multi-seed evaluation, sweeps, generalization & ablations."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -191,40 +328,23 @@ def run_phase4_evaluation(
 
     # Each policy is independently trained. Component-off ablations are also
     # retrained with that component disabled to avoid train/evaluation mismatch.
-    model_banks: List[Dict[str, Any]] = []
-    for run_i in range(training_runs):
-        train_seed = seed + run_i * 10007
-        predictor, pred_stats = train_cqi_predictor(cfg, seed=train_seed)
-        dqn_agent, dqn_hist = train_base_dqn(cfg, seed=train_seed)
-        ppo_agent, ppo_hist = train_attention_ppo(cfg, predictor=predictor, seed=train_seed)
-
-        cfg_scalar = replace(cfg, ppo_scalar_alpha=True)
-        ppo_scalar, _ = train_attention_ppo(cfg_scalar, predictor=predictor, seed=train_seed)
-
-        cfg_mlp = replace(cfg, use_attention=False)
-        ppo_mlp, _ = train_attention_ppo(cfg_mlp, predictor=predictor, seed=train_seed)
-
-        cfg_no_predictor = replace(cfg, use_predictor=False)
-        ppo_no_predictor, _ = train_attention_ppo(cfg_no_predictor, predictor=None, seed=train_seed)
-        cfg_no_repair = replace(cfg, enable_repair=False)
-        ppo_no_repair, _ = train_attention_ppo(cfg_no_repair, predictor=predictor, seed=train_seed)
-        cfg_no_content = replace(cfg, content_aware=False)
-        ppo_no_content, _ = train_attention_ppo(cfg_no_content, predictor=predictor, seed=train_seed)
-        cfg_no_olla = replace(cfg, olla_enabled=False)
-        ppo_no_olla, _ = train_attention_ppo(cfg_no_olla, predictor=predictor, seed=train_seed)
-        cfg_no_eesm = replace(cfg, eesm_mcs=False)
-        ppo_no_eesm, _ = train_attention_ppo(cfg_no_eesm, predictor=predictor, seed=train_seed)
-
-        sac_agent, sac_hist = train_offpolicy_agent(cfg, algo="sac", predictor=predictor, seed=train_seed)
-        td3_agent, td3_hist = train_offpolicy_agent(cfg, algo="td3", predictor=predictor, seed=train_seed)
-        model_banks.append({
-            "training_seed": train_seed, "predictor": predictor, "pred_stats": pred_stats,
-            "dqn": dqn_agent, "dqn_hist": dqn_hist, "ppo": ppo_agent, "ppo_hist": ppo_hist,
-            "scalar": ppo_scalar, "mlp": ppo_mlp, "no_predictor": ppo_no_predictor,
-            "no_repair": ppo_no_repair, "no_content": ppo_no_content,
-            "no_olla": ppo_no_olla, "no_eesm": ppo_no_eesm,
-            "sac": sac_agent, "sac_hist": sac_hist, "td3": td3_agent, "td3_hist": td3_hist,
-        })
+    # Training runs are spread over worker processes (default: all cores but two).
+    if workers is None:
+        workers = max(1, min((os.cpu_count() or 2) - 2, training_runs * 11))
+    ckpt_dir: Optional[Path] = None
+    if resume:
+        ckpt_dir = output_dir / "ckpt"
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        fingerprint = hashlib.sha1(
+            json.dumps([asdict(cfg), seed, training_runs], sort_keys=True, default=str).encode()
+        ).hexdigest()
+        stamp = ckpt_dir / "config.sha1"
+        if stamp.exists() and stamp.read_text().strip() != fingerprint:
+            raise RuntimeError(
+                f"{ckpt_dir} holds models trained with a different config; use a new --run-id or delete it."
+            )
+        stamp.write_text(fingerprint)
+    model_banks = _train_model_banks(cfg, seed, training_runs, workers, ckpt_dir)
 
     # Keep the first trained bank for single-policy sweeps and legacy artifacts.
     first_bank = model_banks[0]
@@ -260,11 +380,17 @@ def run_phase4_evaluation(
                 ("Proportional Fair (PF)", "Proportional Fair (PF)", {}),
                 ("Best-CQI", "Best-CQI", {}),
                 ("Round Robin (RR)", "Round Robin (RR)", {}),
+                # Same inner layer as the proposed scheme with repair off / on, so the repair gain is isolated
+                ("PF + Filter (No Repair)", "PF + Filter (No Repair)", {}),
+                ("PF + C3 Repair", "PF + C3 Repair", {}),
+                ("RR + Filter (No Repair)", "RR + Filter (No Repair)", {}),
+                ("RR + C3 Repair", "RR + C3 Repair", {}),
                 (f"Best Fixed Alpha ({best_alpha:.2f})", "Best Fixed Alpha", {"fixed_alpha": best_alpha}),
                 ("Proposed (Attention-PPO)", "Proposed (C1-C5)", {"ppo_agent": bank["ppo"], "predictor": bank["predictor"]}),
                 ("Scalar-Alpha PPO", "Proposed (C1-C5)", {"ppo_agent": bank["scalar"], "predictor": bank["predictor"]}),
                 ("SAC (Per-UAV)", "Proposed (C1-C5)", {"ppo_agent": bank["sac"], "predictor": bank["predictor"]}),
                 ("TD3 (Per-UAV)", "Proposed (C1-C5)", {"ppo_agent": bank["td3"], "predictor": bank["predictor"]}),
+                ("DDPG (Per-UAV)", "Proposed (C1-C5)", {"ppo_agent": bank["ddpg"], "predictor": bank["predictor"]}),
             )
             for label, mode, kwargs in algorithm_specs:
                 res = evaluate_scheduler(ep, mode, cfg, **kwargs)
@@ -292,6 +418,7 @@ def run_phase4_evaluation(
             {"agent": "Proposed (Attention-PPO)", "training_seed": bank["training_seed"], "episodes_to_95pct": _episodes_to_95pct(bank["ppo_hist"]["ppo_reward_ma"])},
             {"agent": "SAC (Per-UAV)", "training_seed": bank["training_seed"], "episodes_to_95pct": _episodes_to_95pct(bank["sac_hist"]["sac_reward"])},
             {"agent": "TD3 (Per-UAV)", "training_seed": bank["training_seed"], "episodes_to_95pct": _episodes_to_95pct(bank["td3_hist"]["td3_reward"])},
+            {"agent": "DDPG (Per-UAV)", "training_seed": bank["training_seed"], "episodes_to_95pct": _episodes_to_95pct(bank["ddpg_hist"]["ddpg_reward"])},
         ])
     conv_df = pd.DataFrame(conv_rows)
     conv_df.to_csv(output_dir / "phase4_convergence_speed.csv", index=False)
@@ -358,19 +485,29 @@ def run_phase4_evaluation(
         lambda sp, s: (replace(cfg, uav_speed_mps=sp), LAWNChannelSimulator(replace(cfg, uav_speed_mps=sp)).generate(K=20, N=52, T=T_sw, seed=s + 70), None),
     )
 
-    # 5. Zero-shot generalization: train PPO at K=12 only, test at K=8,16,24,32
+    # 5. Generalization across fleet size. The PPO/DQN are trained once (PPO on randomized K in DR_K_CHOICES,
+    #    DQN at K=20) and tested at K=8..40 without retraining; K=24+ lie outside the PPO training range.
+    #    Fixed-rule baselines are evaluated at every K so the learned policies can be judged against them.
     gen_rows: List[Dict[str, Any]] = []
     for bank in model_banks:
-        cfg_k12 = replace(cfg, num_uavs=12)
-        ppo_k12, _ = train_attention_ppo(cfg_k12, predictor=bank["predictor"], seed=bank["training_seed"] + 1)
-        for k_test in (8, 16, 24, 32):
+        gen_specs = (
+            ("PF", "Proportional Fair (PF)", {}),
+            ("RR", "Round Robin (RR)", {}),
+            ("PF + C3 Repair", "PF + C3 Repair", {}),
+            ("RR + C3 Repair", "RR + C3 Repair", {}),
+            ("Base Paper (DQN, trained K=20)", "Base Paper (DQN)", {"dqn_agent": bank["dqn"]}),
+            ("DQN + C3 Repair (DQN trained K=20)", "Ablation: DQN + C3 Repair", {"dqn_agent": bank["dqn"]}),
+            ("Zero-Shot PPO (trained K in DR set)", "Proposed (C1-C5)", {"ppo_agent": bank["ppo"], "predictor": bank["predictor"]}),
+        )
+        for k_test in (8, 16, 24, 32, 40):
             for s_eval in seeds:
                 ep_g = sim.generate(K=k_test, N=52, T=T_sw, seed=s_eval + 80)
-                res_g = evaluate_scheduler(ep_g, "Proposed (C1-C5)", cfg, ppo_agent=ppo_k12, predictor=bank["predictor"])
-                gen_rows.append(_extract_row(res_g, w, {
-                    "test_K": k_test, "algorithm": "Zero-Shot PPO (trained K=12)", "seed": s_eval,
-                    "training_seed": bank["training_seed"],
-                }))
+                for label, m_call, kw in gen_specs:
+                    res_g = evaluate_scheduler(ep_g, m_call, cfg, **kw)
+                    gen_rows.append(_extract_row(res_g, w, {
+                        "test_K": k_test, "algorithm": label, "seed": s_eval,
+                        "training_seed": bank["training_seed"],
+                    }))
     gen_df = _summarize_training_runs(gen_rows, ["test_K", "algorithm"])
     pd.DataFrame(gen_rows).to_csv(output_dir / "phase4_zeroshot_generalization_raw.csv", index=False)
     gen_df.to_csv(output_dir / "phase4_zeroshot_generalization.csv", index=False)
@@ -381,6 +518,8 @@ def run_phase4_evaluation(
     for bank in model_banks:
         ab_variants = [
             ("Base Paper (DQN)", "Base Paper (DQN)", cfg, {"dqn_agent": bank["dqn"]}),
+            ("PF + Filter (No Repair)", "PF + Filter (No Repair)", cfg, {}),
+            ("PF + C3 Repair", "PF + C3 Repair", cfg, {}),
             ("DQN + C3 Repair", "Ablation: DQN + C3 Repair", cfg, {"dqn_agent": bank["dqn"]}),
             ("Full Proposed (Attention-PPO, C1-C5)", "Proposed (C1-C5)", cfg, {"ppo_agent": bank["ppo"], "predictor": bank["predictor"]}),
             ("Scalar-Alpha PPO", "Proposed (C1-C5)", replace(cfg, ppo_scalar_alpha=True), {"ppo_agent": bank["scalar"], "predictor": bank["predictor"]}),
@@ -390,6 +529,7 @@ def run_phase4_evaluation(
             ("No Content-Aware (C4 Off)", "Proposed (C1-C5)", replace(cfg, content_aware=False), {"ppo_agent": bank["no_content"], "predictor": bank["predictor"]}),
             ("SAC (Per-UAV)", "Proposed (C1-C5)", cfg, {"ppo_agent": bank["sac"], "predictor": bank["predictor"]}),
             ("TD3 (Per-UAV)", "Proposed (C1-C5)", cfg, {"ppo_agent": bank["td3"], "predictor": bank["predictor"]}),
+            ("DDPG (Per-UAV)", "Proposed (C1-C5)", cfg, {"ppo_agent": bank["ddpg"], "predictor": bank["predictor"]}),
             ("No OLLA (C5 Off)", "Proposed (C1-C5)", replace(cfg, olla_enabled=False), {"ppo_agent": bank["no_olla"], "predictor": bank["predictor"]}),
             ("No EESM (C5 Off)", "Proposed (C1-C5)", replace(cfg, eesm_mcs=False), {"ppo_agent": bank["no_eesm"], "predictor": bank["predictor"]}),
         ]
@@ -416,8 +556,11 @@ def run_phase4_evaluation(
         significance_rows,
         "method",
         [
+            ("PF + C3 Repair", "PF + Filter (No Repair)"),
+            ("PF + Filter (No Repair)", "Proportional Fair (PF)"),
             ("Proposed (Attention-PPO)", "Base Paper (DQN)"),
             ("Proposed (Attention-PPO)", "Proportional Fair (PF)"),
+            ("Proposed (Attention-PPO)", "PF + C3 Repair"),
             ("DQN + C3 Repair", "Base Paper (DQN)"),
             ("DQN + C3 Repair", "Full Proposed (Attention-PPO, C1-C5)"),
             ("Full Proposed (Attention-PPO, C1-C5)", "No Predictor (C2 Off)"),
@@ -429,7 +572,27 @@ def run_phase4_evaluation(
     )
     paired_df.to_csv(output_dir / "phase4_paired_training_significance.csv", index=False)
 
+    # 7. Complexity and signalling overhead (first training run, K = cfg.num_uavs)
+    complexity_df = _complexity_table(cfg, first_bank, sim, T_eval, w)
+    complexity_df.to_csv(output_dir / "phase4_complexity.csv", index=False)
+
+    # 8. Training histories (reward, outage, alpha and dual curves) for the convergence figures
+    pd.concat(
+        [b["ppo_hist"].assign(agent="Proposed (Attention-PPO)", training_seed=b["training_seed"]) for b in model_banks]
+        + [b["dqn_hist"].assign(agent="Base Paper (DQN)", training_seed=b["training_seed"]) for b in model_banks],
+        ignore_index=True,
+    ).to_csv(output_dir / "phase4_training_histories.csv", index=False)
+
+    try:
+        from uav_opt.experiments.phase4_figures import generate_phase4_figures
+        figure_paths = generate_phase4_figures(output_dir)
+    except Exception as exc:  # figures must never discard hours of results
+        print(f"  [warn] Phase 4 figure generation failed: {exc}")
+        figure_paths = []
+
     return {
+        "complexity_df": complexity_df,
+        "figure_paths": figure_paths,
         "main_df": main_df,
         "conv_df": conv_df,
         "ablation_df": ab_df,

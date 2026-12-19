@@ -322,3 +322,112 @@ def test_c3_baselines_run_and_respect_ofdma() -> None:
         assert np.all(res["x_hist"].sum(axis=1) == 1)  # every RB owned by exactly one UAV, every TTI
         assert np.all(res["R_v_hist"] <= res["R_mcs_hist"] + 1e-9)
         assert res["switches_per_sec_seg"] >= 0.0
+
+
+def test_repair_isolation_baselines_and_monotone_planning() -> None:
+    """'+ Filter (No Repair)' must run, respect OFDMA, and never beat its repaired twin on nominal planning."""
+    from uav_opt.channel_paper import PaperChannelSimulator
+
+    cfg = SimConfig(scenario="paper", cqi_delay_ttis=0, cqi_est_error_std=0.0, content_aware=False, eval_steps=80)
+    ep = PaperChannelSimulator(cfg).generate(K=8, N=24, T=80, seed=5)
+    for base in ("PF", "RR"):
+        off = evaluate_scheduler(ep, f"{base} + Filter (No Repair)", cfg)
+        on = evaluate_scheduler(ep, f"{base} + C3 Repair", cfg)
+        assert np.all(off["x_hist"].sum(axis=1) == 1)
+        assert np.all(off["R_v_hist"] <= off["R_mcs_hist"] + 1e-9)
+        assert float(np.mean(on["Q_t"])) >= float(np.mean(off["Q_t"])) - 1e-6
+
+
+def test_dual_ascent_is_symmetric_and_projected() -> None:
+    from uav_opt.agents.ppo import update_duals
+
+    cfg = SimConfig(outage_target=0.10, shortfall_target=0.02, lagrangian_lr=0.05)
+    up_o, up_q = update_duals(cfg, 1.0, 1.0, mean_outage=0.5, mean_shortfall=0.5)
+    dn_o, dn_q = update_duals(cfg, 1.0, 1.0, mean_outage=0.0, mean_shortfall=0.0)
+    assert up_o > 1.0 and dn_o < 1.0
+    assert up_q > 1.0 and dn_q < 1.0  # lambda_quality now also decreases when the constraint is met
+    lo_o, lo_q = update_duals(cfg, 0.05, 0.0, mean_outage=0.0, mean_shortfall=0.0)
+    assert lo_o == 0.05 and lo_q == 0.0  # projection onto [0.05, 4] and [0, 4]
+
+
+def test_ppo_exploration_std_is_per_uav_and_all_learners_share_reward() -> None:
+    import torch
+
+    from uav_opt.agents import AttentionActorCritic, DDPGAgent, train_offpolicy_agent
+
+    net = AttentionActorCritic()
+    _, std, _ = net(torch.randn(2, 6, 10))
+    assert std.shape == (2, 6)  # one exploration std per UAV, not a single shared scalar
+
+    cfg = SimConfig(ppo_episodes=2, ppo_episode_steps=12, lstm_epochs=2)
+    agent, hist = train_offpolicy_agent(cfg, algo="ddpg", predictor=None, seed=1)
+    assert isinstance(agent, DDPGAgent)
+    for col in ("ddpg_reward", "ppo_reward_ma", "ppo_outage", "ppo_alpha_close", "lambda_outage"):
+        assert col in hist.columns
+
+
+def test_update_duals_ignores_infeasible_outage_target():
+    from uav_opt.agents.ppo import update_duals
+    cfg = SimConfig()
+    # Reference already has 30% outage: a 25% outage must not push lambda_outage up
+    up, _ = update_duals(cfg, 1.0, 0.0, mean_outage=0.25, mean_shortfall=0.0, ref_outage=0.30)
+    assert up < 1.0
+    # Without a reference, the same outage is above the 10% target and raises lambda_outage
+    up2, _ = update_duals(cfg, 1.0, 0.0, mean_outage=0.25, mean_shortfall=0.0, ref_outage=0.0)
+    assert up2 > 1.0
+
+
+def test_phase4_figures_from_saved_csvs(tmp_path):
+    import pandas as pd
+    from uav_opt.experiments.phase4_figures import generate_phase4_figures
+    pd.DataFrame({
+        "algorithm": ["A", "B"], "mean_quality": [1.0, 2.0], "ci95_quality": [0.1, float("nan")],
+    }).to_csv(tmp_path / "phase4_main_benchmark_10seeds.csv", index=False)
+    paths = generate_phase4_figures(tmp_path)
+    assert [p.name for p in paths] == ["fig_phase4_benchmark.png"]
+    assert paths[0].exists()
+
+
+def test_harq_retransmissions_occupy_resource_blocks():
+    from uav_opt.link import HARQTracker
+    harq = HARQTracker(num_uavs=2, max_retx=3, rtt_ttis=4, seed=1)
+    # A certain failure (bler = 1) at t=0 on 3 RBs is retransmitted at t=4 on the same 3 RBs
+    harq.step(0, np.array([2.0, 0.0]), np.array([1.0, 0.0]), rbs=np.array([3, 0]))
+    assert harq.due_rbs(3) == 0
+    assert harq.due_rbs(4) == 3
+
+
+def test_harq_rb_usage_lowers_quality_versus_free_retransmissions():
+    from dataclasses import replace
+    cfg = SimConfig(scenario="a2g")
+    sim = LAWNChannelSimulator(cfg)
+    ep = sim.generate(K=cfg.num_uavs, N=cfg.total_rbs, T=150, seed=42)
+    q = {}
+    for uses in (False, True):
+        res = evaluate_scheduler(ep, "Proportional Fair (PF)", replace(cfg, harq_uses_rbs=uses))
+        q[uses] = float(np.mean(res["Q_t"][20:]))
+        assert res["x_hist"].sum(axis=1).max() <= cfg.total_rbs
+    assert q[True] < q[False]
+
+
+def test_fit_theta_beta_recovers_known_curve():
+    from uav_opt.experiments.fit_video_quality import fit_theta_beta
+    r = np.linspace(0.33, 10.0, 30)
+    q = 0.976 * np.log10(143.2 * r) + np.random.default_rng(0).normal(0.0, 0.01, r.size)
+    theta, beta, rmse = fit_theta_beta(r, q)
+    assert abs(theta - 0.976) < 0.05
+    assert abs(beta - 143.2) / 143.2 < 0.15
+    assert rmse < 0.05
+
+def test_phase4_checkpoint_resume_skips_saved_models(tmp_path):
+    from uav_opt.experiments import phase4_eval as p4
+    calls = []
+
+    def fn(x):
+        calls.append(x)
+        return {"v": x}
+
+    assert p4._ckpt_call(tmp_path, "a", fn, 3) == {"v": 3}
+    assert p4._ckpt_call(tmp_path, "a", fn, 99) == {"v": 3}  # loaded from disk, not recomputed
+    assert calls == [3]
+    assert p4._ckpt_call(None, "a", fn, 5) == {"v": 5}  # no checkpoint dir: always compute

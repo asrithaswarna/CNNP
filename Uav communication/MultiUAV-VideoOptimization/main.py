@@ -9,7 +9,7 @@ import sys
 import time
 from typing import Sequence
 
-from uav_opt.agents import train_attention_ppo, train_base_dqn, train_cqi_predictor
+from uav_opt.agents import train_attention_ppo, train_base_dqn, train_cqi_predictor, train_offpolicy_agent
 from uav_opt.config import SimConfig, save_config_json, set_global_seed
 from uav_opt.experiments import (
     run_multi_seed_benchmark,
@@ -47,6 +47,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--steps", type=int, default=None, help="TTIs per evaluation episode (1 TTI = 1 ms).")
     parser.add_argument("--episodes", type=int, default=None, help="Training episodes override.")
     parser.add_argument("--training-seeds", type=int, default=None, help="Independent Phase 4 agent-training runs (default: 1 in --fast, otherwise 3).")
+    parser.add_argument("--workers", type=int, default=None, help="Phase 4 training processes (default: CPU cores - 2; 1 = sequential).")
+    parser.add_argument("--resume", action="store_true", help="Phase 4: save each trained model to <run>/ckpt and skip models already saved there (rerun with the same --run-id after an interruption).")
     parser.add_argument("--cqi-delay", type=int, default=2, help="CQI feedback reporting delay in TTIs (a2g).")
     # Extension C1-C5 ablation switches
     parser.add_argument("--rl-algo", choices=("ppo", "sac", "td3", "ddpg"), default="ppo", help="C1 continuous-alpha RL algorithm.")
@@ -172,7 +174,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"\n[Phase 4] Evaluation over {phase4_training_runs} independent training runs x {len(cfg.eval_seeds)} channel seeds...")
         p4 = run_phase4_evaluation(
             cfg, output_dir=run_dir, seed=cfg.master_seed, fast=args.fast,
-            training_runs=phase4_training_runs,
+            training_runs=phase4_training_runs, workers=args.workers, resume=args.resume,
         )
         print("\n" + "=" * 104)
         print(f" PHASE 4 MAIN BENCHMARK (95% CI across {phase4_training_runs} training runs; {len(cfg.eval_seeds)} channel seeds/run)")
@@ -182,6 +184,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f" PHASE 4 ABLATION TABLE ({phase4_training_runs} training runs x {len(cfg.eval_seeds)} channel seeds)")
         print("=" * 104)
         print(p4["ablation_df"].round(3).to_string(index=False))
+        print("\n" + "=" * 104)
+        print(" PHASE 4 COMPLEXITY / SIGNALLING OVERHEAD")
+        print("=" * 104)
+        print(p4["complexity_df"].round(3).to_string(index=False))
+        for fp in p4["figure_paths"]:
+            print(f"  * Plot -> {fp.name}")
         print("\n  (DP / Lagrangian gap analysis: python -m uav_opt.experiments.sensitivity gap)")
         print(f"\n  * Total Runtime      : {time.perf_counter() - t_pipeline_start:.2f} seconds")
         print(f"  * Output Directory   : {run_dir.resolve()}")
@@ -203,7 +211,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"  * Ordering DQN > PF > RR > Best-CQI : {acc['order_dqn_gt_pf_gt_rr_gt_bestcqi']}")
         print(f"  * Best-CQI highest sum-rate         : {acc['bestcqi_highest_sum_rate']}")
         print(f"  * Best-CQI lowest quality           : {acc['bestcqi_lowest_quality']}")
-        print(f"  * DQN gain over PF                  : {acc['dqn_gain_over_pf_pct']:+.2f}%")
+        print(f"  * DQN gain over PF                  : {acc['dqn_gain_over_pf_pct']:+.2f}%  (paper: up to +{acc['paper_reported_gain_pct']:.2f}%)")
+        print(f"  * Within 3 pp of the paper's gain   : {acc['dqn_gain_within_3pp_of_paper']}")
         plot_paths = generate_paper_figures(run_dir, repro, show_plots=not args.no_show)
         for p in plot_paths:
             print(f"  * Plot -> {p.name}")
@@ -240,13 +249,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"Mean Alpha={dqn_c3_hist['dqn_mean_alpha'].iloc[-5:].mean():.2f}"
         )
 
-    print(f"\n[Step 3/6] Training Proposed Per-UAV Attention-PPO ({cfg.ppo_episodes} episodes)...")
+    print(f"\n[Step 3/6] Training Proposed Per-UAV Learner [{cfg.rl_algo.upper()}] ({cfg.ppo_episodes} episodes)...")
     t0 = time.perf_counter()
-    ppo_agent, ppo_hist = train_attention_ppo(cfg, predictor=predictor, seed=cfg.master_seed)
+    if cfg.rl_algo == "ppo":
+        ppo_agent, ppo_hist = train_attention_ppo(cfg, predictor=predictor, seed=cfg.master_seed)
+    else:
+        ppo_agent, ppo_hist = train_offpolicy_agent(cfg, algo=cfg.rl_algo, predictor=predictor, seed=cfg.master_seed)
     print(
         f"           -> Done in {time.perf_counter() - t0:.2f}s | "
         f"Final 8-Ep Avg Reward={ppo_hist['ppo_reward_ma'].iloc[-1]:.2f} | "
-        f"Alpha Close={ppo_hist['ppo_alpha_close'].iloc[-5:].mean():.2f} vs Edge={ppo_hist['ppo_alpha_edge'].iloc[-5:].mean():.2f}"
+        f"Alpha Close={ppo_hist['ppo_alpha_close'].iloc[-5:].mean():.2f} vs Edge={ppo_hist['ppo_alpha_edge'].iloc[-5:].mean():.2f} | "
+        f"Outage={ppo_hist['ppo_outage'].iloc[-5:].mean() * 100:.1f}% (target {cfg.outage_target * 100:.0f}%)"
     )
 
     print(f"\n[Step 4/6] Evaluating All Schedulers across {len(cfg.eval_seeds)} Independent Seeds...")
@@ -265,6 +278,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         per_seed.to_csv(run_dir / "benchmark_per_seed.csv", index=False)
         algs = set(per_seed["algorithm"])
         wanted = [
+            ("PF + C3 Repair", "PF + Filter (No Repair)"),
+            ("RR + C3 Repair", "RR + Filter (No Repair)"),
+            ("PF + Filter (No Repair)", "Proportional Fair (PF)"),
+            ("RR + Filter (No Repair)", "Round Robin (RR)"),
             ("Ablation: DQN + C3 Repair", "RR + C3 Repair"),
             ("Ablation: DQN + C3 Repair", "PF + C3 Repair"),
             ("DQN (C3-trained) + C3 Repair", "RR + C3 Repair"),

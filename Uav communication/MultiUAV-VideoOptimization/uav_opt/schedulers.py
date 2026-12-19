@@ -119,11 +119,17 @@ def evaluate_scheduler(
 
         olla_off = olla.offsets if olla is not None else None
 
+        # HARQ retransmissions due now occupy RBs, so new transmissions see a narrower band (all schedulers alike).
+        n_ret = min(harq.due_rbs(t), N - 1) if (harq is not None and cfg.harq_uses_rbs) else 0
+        N_eff = N - n_ret
+        cqi_obs_t = ep.cqi_obs[t][:, n_ret:]
+        cqi_true_use = ep.cqi_true[t][:, n_ret:] if use_true_cqi is not None else None
+
         if mode == "Best-CQI":
             weights = np.ones(K, dtype=float)
             x_tk, _, R_mcs, R_v, bler = inner_layer_base(
-                ep.cqi_obs[t], weights, bt_grid, cfg.rb_bandwidth_mhz,
-                cqi_true_t=use_true_cqi[t] if use_true_cqi is not None else None,
+                cqi_obs_t, weights, bt_grid, cfg.rb_bandwidth_mhz,
+                cqi_true_t=cqi_true_use,
                 bler_steepness=cfg.bler_steepness,
                 uplink_power_cap=use_cap,
                 power_ref_rbs=cfg.power_ref_rbs,
@@ -138,8 +144,8 @@ def evaluate_scheduler(
             a_use = 1.0 if mode != "Best Fixed Alpha" else fixed_alpha
             weights = r_bar_prev ** (-a_use)
             x_tk, _, R_mcs, R_v, bler = inner_layer_base(
-                ep.cqi_obs[t], weights, bt_grid, cfg.rb_bandwidth_mhz,
-                cqi_true_t=use_true_cqi[t] if use_true_cqi is not None else None,
+                cqi_obs_t, weights, bt_grid, cfg.rb_bandwidth_mhz,
+                cqi_true_t=cqi_true_use,
                 bler_steepness=cfg.bler_steepness,
                 uplink_power_cap=use_cap,
                 power_ref_rbs=cfg.power_ref_rbs,
@@ -151,11 +157,11 @@ def evaluate_scheduler(
             alpha_hist[t] = a_use
 
         elif mode in ("Round Robin (RR)", "RR"):
-            x_tk = np.zeros((K, N), dtype=int)
-            for n in range(N):
+            x_tk = np.zeros((K, N_eff), dtype=int)
+            for n in range(N_eff):
                 x_tk[(t * N + n) % K, n] = 1
-            r_obs = CQI_SE_TABLE[ep.cqi_obs[t]]
-            r_true = CQI_SE_TABLE[use_true_cqi[t]] if use_true_cqi is not None else None
+            r_obs = CQI_SE_TABLE[cqi_obs_t]
+            r_true = CQI_SE_TABLE[cqi_true_use] if cqi_true_use is not None else None
             _, R_mcs, R_v, bler = compute_mcs_and_video_rate(
                 x_tk, r_obs, bt_grid, cfg.rb_bandwidth_mhz,
                 r_cqi_true=r_true, bler_steepness=cfg.bler_steepness,
@@ -175,8 +181,8 @@ def evaluate_scheduler(
             alpha_hist[t] = alpha_t
             weights = r_bar_prev ** (-alpha_t)
             x_tk, _, R_mcs, R_v, bler = inner_layer_base(
-                ep.cqi_obs[t], weights, bt_grid, cfg.rb_bandwidth_mhz,
-                cqi_true_t=use_true_cqi[t] if use_true_cqi is not None else None,
+                cqi_obs_t, weights, bt_grid, cfg.rb_bandwidth_mhz,
+                cqi_true_t=cqi_true_use,
                 bler_steepness=cfg.bler_steepness,
                 uplink_power_cap=use_cap,
                 power_ref_rbs=cfg.power_ref_rbs,
@@ -191,8 +197,8 @@ def evaluate_scheduler(
                 cfg.rbar_floor,
             )
             _, _, _, R_v_ref, _ = inner_layer_base(
-                ep.cqi_obs[t], r_bar_ref ** (-1.0), bt_grid, cfg.rb_bandwidth_mhz,
-                cqi_true_t=use_true_cqi[t] if use_true_cqi is not None else None,
+                cqi_obs_t, r_bar_ref ** (-1.0), bt_grid, cfg.rb_bandwidth_mhz,
+                cqi_true_t=cqi_true_use,
                 bler_steepness=cfg.bler_steepness,
                 uplink_power_cap=use_cap,
                 power_ref_rbs=cfg.power_ref_rbs,
@@ -221,11 +227,11 @@ def evaluate_scheduler(
             alpha_hist[t] = alpha_t
             weights = r_bar_prev ** (-alpha_t)
             x_tk, _, R_mcs, R_v, bler = inner_layer_bitrate_aware(
-                ep.cqi_obs[t], weights, ep.distances_2d[t], ep.theta_k, ep.beta_k,
+                cqi_obs_t, weights, ep.distances_2d[t], ep.theta_k, ep.beta_k,
                 R_v_hist, t, bt_grid, rb_bandwidth_mhz=cfg.rb_bandwidth_mhz,
                 window_size=cfg.window_size_t0, var_penalty=cfg.var_penalty,
                 distance_boost=cfg.distance_boost, pred_cqi_mean=None,
-                cqi_true_t=use_true_cqi[t] if use_true_cqi is not None else None,
+                cqi_true_t=cqi_true_use,
                 enable_repair=True, prev_sum_k=win_prev_sum,
                 bler_steepness=cfg.bler_steepness,
                 uplink_power_cap=use_cap,
@@ -237,19 +243,22 @@ def evaluate_scheduler(
             )
             dqn_reward_prev = float(Q_t_hist[t - 1]) if t > 0 else 0.0
 
-        elif mode in ("PF + C3 Repair", "RR + C3 Repair"):
-            # Same repair step as DQN+C3, but with a fixed non-learning allocation rule (fair baseline)
+        elif mode in ("PF + C3 Repair", "RR + C3 Repair", "PF + Filter (No Repair)", "RR + Filter (No Repair)"):
+            # Same inner layer as DQN+C3 with a fixed non-learning allocation rule (fair baseline).
+            # "+ Filter (No Repair)" keeps the variance filter and distance boost but disables the repair
+            # stages, so (C3 Repair) - (Filter, No Repair) isolates the gain of the repair step itself.
             is_rr = mode.startswith("RR")
+            repair_on = mode.endswith("C3 Repair")
             weights = np.ones(K, dtype=float) if is_rr else r_bar_prev ** (-1.0)
-            rr_owner = (t * N + np.arange(N)) % K if is_rr else None
+            rr_owner = (t * N + np.arange(N_eff)) % K if is_rr else None
             alpha_hist[t] = -1.0 if is_rr else 1.0
             x_tk, _, R_mcs, R_v, bler = inner_layer_bitrate_aware(
-                ep.cqi_obs[t], weights, ep.distances_2d[t], ep.theta_k, ep.beta_k,
+                cqi_obs_t, weights, ep.distances_2d[t], ep.theta_k, ep.beta_k,
                 R_v_hist, t, bt_grid, rb_bandwidth_mhz=cfg.rb_bandwidth_mhz,
                 window_size=cfg.window_size_t0, var_penalty=cfg.var_penalty,
                 distance_boost=cfg.distance_boost, pred_cqi_mean=None,
-                cqi_true_t=use_true_cqi[t] if use_true_cqi is not None else None,
-                enable_repair=True, prev_sum_k=win_prev_sum,
+                cqi_true_t=cqi_true_use,
+                enable_repair=repair_on, prev_sum_k=win_prev_sum,
                 bler_steepness=cfg.bler_steepness,
                 uplink_power_cap=use_cap,
                 power_ref_rbs=cfg.power_ref_rbs,
@@ -277,7 +286,7 @@ def evaluate_scheduler(
             alpha_hist[t] = alphas
             weights = (r_bar_prev ** (-alphas)) * (ep.theta_k / cfg.theta_base)
             x_tk, _, R_mcs, R_v, bler = inner_layer_bitrate_aware(
-                ep.cqi_obs[t],
+                cqi_obs_t,
                 weights,
                 ep.distances_2d[t],
                 ep.theta_k,
@@ -290,7 +299,7 @@ def evaluate_scheduler(
                 var_penalty=cfg.var_penalty,
                 distance_boost=cfg.distance_boost,
                 pred_cqi_mean=pred_in if (use_pred and cfg.predictor_in_weights) else None,
-                cqi_true_t=use_true_cqi[t] if use_true_cqi is not None else None,
+                cqi_true_t=cqi_true_use,
                 enable_repair=cfg.enable_repair,
                 obs_mean_cqi=obs_mean_raw,
                 prev_sum_k=win_prev_sum,
@@ -306,6 +315,11 @@ def evaluate_scheduler(
             raise ValueError(f"Unknown scheduler mode: {mode}")
 
         t_sched_total += (time.perf_counter() - t0) * 1000.0
+
+        if n_ret > 0:
+            x_full = np.zeros((K, N), dtype=int)
+            x_full[:, n_ret:] = x_tk
+            x_tk = x_full
 
         if olla is not None:
             olla.update(bler, np.sum(x_tk, axis=1) > 0, rng=olla_rng)
@@ -323,7 +337,7 @@ def evaluate_scheduler(
         rv_nom_hist[t] = r_v_nom
 
         if harq is not None:
-            R_v = harq.step(t, r_v_nom, bler)
+            R_v = harq.step(t, r_v_nom, bler, rbs=np.sum(x_tk, axis=1))
 
         x_history[t] = x_tk
         last_rb_share = np.sum(x_tk, axis=1) / float(N)

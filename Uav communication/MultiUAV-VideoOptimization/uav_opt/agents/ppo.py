@@ -23,31 +23,102 @@ from uav_opt.video import compute_video_quality
 # distance, elevation, theta, beta, total RBs. Shared by PPO, SAC, TD3, and DDPG.
 STATE_FEAT_DIM = 10
 
+# Domain randomization grid shared by every learner (PPO, SAC, TD3, DDPG).
+DR_K_CHOICES = (8, 12, 16, 20)
+DR_N_CHOICES = (25, 36, 52, 79)
 
-class RunningNorm:
-    """Welford online mean/std normalizer for rewards."""
 
-    def __init__(self) -> None:
-        self.count = 0
-        self.mean = 0.0
-        self.m2 = 0.0
+class PFRepairReference:
+    """Static-alpha reference scheduler (PF, alpha = 1, same inner layer) used in the reward.
 
-    def update(self, x: np.ndarray) -> None:
-        arr = np.asarray(x, dtype=float).ravel()
-        for v in arr:
-            self.count += 1
-            delta = v - self.mean
-            self.mean += delta / self.count
-            self.m2 += delta * (v - self.mean)
+    Every learner is rewarded for its gain over this reference (base paper Eq. 24, Q_t - Q_t^o), which
+    makes the reward comparable across random (K, N). It keeps its own OLLA state and R_v history.
+    """
 
-    @property
-    def std(self) -> float:
-        if self.count < 2:
-            return 1.0
-        return max(math.sqrt(self.m2 / (self.count - 1)), 1e-4)
+    def __init__(self, cfg: SimConfig, K: int, T: int) -> None:
+        self.cfg = cfg
+        self.hist = np.zeros((T, K), dtype=float)
+        self.olla = (
+            OLLAController(K, target_bler=cfg.olla_target_bler, step_up=cfg.olla_step_up)
+            if cfg.olla_enabled
+            else None
+        )
 
-    def normalize(self, x: np.ndarray) -> np.ndarray:
-        return (x - self.mean) / self.std
+    def step(
+        self,
+        ep: ChannelEpisode,
+        t: int,
+        bitrates: np.ndarray,
+        pred_in: Optional[np.ndarray],
+        obs_mean_raw: np.ndarray,
+        rng: np.random.Generator,
+    ) -> np.ndarray:
+        cfg = self.cfg
+        K = self.hist.shape[1]
+        st = max(0, t - cfg.window_size_t0)
+        r_bar = np.full(K, 0.5, dtype=float) if t == 0 else np.maximum(np.mean(self.hist[st:t], axis=0), cfg.rbar_floor)
+        w_ref = (r_bar ** (-1.0)) * (ep.theta_k / cfg.theta_base)
+        x_ref, _, _, R_v_ref, bler_ref = inner_layer_bitrate_aware(
+            ep.cqi_obs[t], w_ref, ep.distances_2d[t], ep.theta_k, ep.beta_k, self.hist, t, bitrates,
+            rb_bandwidth_mhz=cfg.rb_bandwidth_mhz, window_size=cfg.window_size_t0,
+            var_penalty=cfg.var_penalty, distance_boost=cfg.distance_boost,
+            pred_cqi_mean=pred_in, cqi_true_t=ep.cqi_true[t], enable_repair=cfg.enable_repair,
+            obs_mean_cqi=obs_mean_raw, bler_steepness=cfg.bler_steepness,
+            uplink_power_cap=cfg.uplink_power_cap, power_ref_rbs=cfg.power_ref_rbs,
+            eesm_mcs=cfg.eesm_mcs, eesm_beta=cfg.eesm_beta,
+            olla_offsets=self.olla.offsets if self.olla is not None else None, rbg_size=cfg.rbg_size,
+        )
+        if self.olla is not None:
+            self.olla.update(bler_ref, np.sum(x_ref, axis=1) > 0, rng=rng)
+        self.hist[t] = R_v_ref
+        return R_v_ref
+
+
+def shaped_reward(
+    cfg: SimConfig,
+    Q_tk: np.ndarray,
+    Q_tk_ref: np.ndarray,
+    R_v: np.ndarray,
+    R_v_ref: np.ndarray,
+    lambda_outage: float,
+    lambda_quality: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per-UAV reward shared by all learners: quality gain + fairness gain - penalised outage/shortfall.
+
+    Returns (reward_vector, outage_indicator, quality_shortfall) for the learner's own scheduler.
+    """
+    K = len(Q_tk)
+    outage_k = (R_v <= 0.0).astype(float)
+    outage_ref = (R_v_ref <= 0.0).astype(float)
+    shortfall = np.maximum(cfg.min_quality_threshold - Q_tk, 0.0)
+    shortfall_ref = np.maximum(cfg.min_quality_threshold - Q_tk_ref, 0.0)
+    r_vec = (
+        ((float(np.sum(Q_tk)) - float(np.sum(Q_tk_ref))) / K) * 2.0
+        + cfg.ppo_fairness_bonus * (jain_fairness_index(Q_tk) - jain_fairness_index(Q_tk_ref))
+        - 0.20 * lambda_outage * (outage_k - outage_ref)
+        - 0.20 * lambda_quality * (shortfall - shortfall_ref)
+    )
+    return r_vec, outage_k, shortfall
+
+
+def update_duals(
+    cfg: SimConfig,
+    lambda_outage: float,
+    lambda_quality: float,
+    mean_outage: float,
+    mean_shortfall: float,
+    ref_outage: float = 0.0,
+) -> Tuple[float, float]:
+    """Projected dual ascent. Both multipliers rise above their target and fall below it.
+
+    The outage target is max(cfg.outage_target, ref_outage): a target below what the static-alpha
+    reference itself achieves is infeasible, and the multiplier would grow without bound and trade
+    video quality for outage the scheduler cannot remove (observed: quality 38.8 vs 40.4).
+    """
+    target = max(cfg.outage_target, ref_outage)
+    lam_o = float(np.clip(lambda_outage + cfg.lagrangian_lr * (mean_outage - target), 0.05, 4.0))
+    lam_q = float(np.clip(lambda_quality + cfg.lagrangian_lr * (mean_shortfall - cfg.shortfall_target), 0.0, 4.0))
+    return lam_o, lam_q
 
 
 class FastSelfAttention(nn.Module):
@@ -100,7 +171,14 @@ class AttentionActorCritic(nn.Module):
             nn.ReLU(),
             nn.Linear(32, 1),
         )
-        self.log_std = nn.Parameter(torch.full((1,), -0.8))
+        # State- and UAV-dependent exploration std (a single shared parameter cannot differentiate UAVs)
+        self.log_std_head = nn.Sequential(
+            nn.Linear(embed_dim * 2, 32),
+            nn.ReLU(),
+            nn.Linear(32, 1),
+        )
+        nn.init.zeros_(self.log_std_head[-1].weight)
+        nn.init.constant_(self.log_std_head[-1].bias, -0.8)
         self.critic_head = nn.Sequential(
             nn.Linear(embed_dim, 32),
             nn.ReLU(),
@@ -116,10 +194,13 @@ class AttentionActorCritic(nn.Module):
             # Plain MLP ablation: mean-pool fleet context without attention
             ctx = h.mean(dim=1, keepdim=True).expand_as(h)
         z = self.norm(h + ctx)
-        raw_mu = self.actor_head(torch.cat([h, ctx], dim=-1)).squeeze(-1)
+        feat = torch.cat([h, ctx], dim=-1)
+        raw_mu = self.actor_head(feat).squeeze(-1)
+        raw_log_std = self.log_std_head(feat).squeeze(-1)
         if self.scalar_alpha:
             raw_mu = raw_mu.mean(dim=1, keepdim=True).expand_as(raw_mu)
-        std = torch.exp(torch.clamp(self.log_std, -2.0, 0.3))
+            raw_log_std = raw_log_std.mean(dim=1, keepdim=True).expand_as(raw_log_std)
+        std = torch.exp(torch.clamp(raw_log_std, -2.0, 0.3))
         value = self.critic_head(z).squeeze(-1)
         return raw_mu, std, value
 
@@ -138,7 +219,6 @@ class AttentionPPOAgent:
             scalar_alpha=cfg.ppo_scalar_alpha,
         )
         self.optimizer = torch.optim.Adam(self.net.parameters(), lr=cfg.ppo_lr)
-        self.reward_norm = RunningNorm()
         self.lambda_outage = float(cfg.ppo_outage_penalty)
         self.lambda_quality = 0.0
 
@@ -255,13 +335,11 @@ def train_attention_ppo(
     sim = LAWNChannelSimulator(cfg)
     bitrates = cfg.discrete_bitrates()
 
-    k_choices = (8, 12, 16, 20)
-    n_choices = (25, 36, 52, 79)
     records: List[Dict[str, float]] = []
 
     for ep_idx in range(1, cfg.ppo_episodes + 1):
-        k_dr = int(rng.choice(k_choices))
-        n_dr = int(rng.choice(n_choices))
+        k_dr = int(rng.choice(DR_K_CHOICES))
+        n_dr = int(rng.choice(DR_N_CHOICES))
         ep = sim.generate(K=k_dr, N=n_dr, T=cfg.ppo_episode_steps, seed=seed + 5000 + ep_idx)
         pred_cqi = (
             predict_cqi_sequence(predictor, ep, cfg.lstm_history)
@@ -272,14 +350,9 @@ def train_attention_ppo(
 
         T, K, N = ep.cqi_obs.shape
         R_v_hist = np.zeros((T, K), dtype=float)
-        R_v_ref_hist = np.zeros((T, K), dtype=float)
+        ref = PFRepairReference(cfg, K, T)
         last_rb_share = np.full(K, 1.0 / K, dtype=float)
         olla = (
-            OLLAController(K, target_bler=cfg.olla_target_bler, step_up=cfg.olla_step_up)
-            if cfg.olla_enabled
-            else None
-        )
-        olla_ref = (
             OLLAController(K, target_bler=cfg.olla_target_bler, step_up=cfg.olla_step_up)
             if cfg.olla_enabled
             else None
@@ -289,12 +362,12 @@ def train_attention_ppo(
         ep_reward = 0.0
         ep_alphas = []
         ep_outages = []
+        ep_ref_outages = []
         ep_shortfalls = []
 
         for t in range(T):
             st = max(0, t - cfg.window_size_t0)
             r_bar_prev = np.full(K, 0.5, dtype=float) if t == 0 else np.maximum(np.mean(R_v_hist[st:t], axis=0), cfg.rbar_floor)
-            r_bar_ref = np.full(K, 0.5, dtype=float) if t == 0 else np.maximum(np.mean(R_v_ref_hist[st:t], axis=0), cfg.rbar_floor)
             pred_in = pred_cqi[t] if (predictor is not None and cfg.use_predictor and cfg.predictor_in_weights) else None
             state_t = agent.build_uav_state(
                 ep, t, pred_cqi[t], r_bar_prev, last_rb_share, N,
@@ -332,56 +405,20 @@ def train_attention_ppo(
             if olla is not None:
                 olla.update(bler, np.sum(x_tk, axis=1) > 0, rng=rng)
 
-            # Reference PF+C3 (alpha=1.0) baseline to make reward invariant to random (K, N)
-            w_ref = (r_bar_ref ** (-1.0)) * (ep.theta_k / cfg.theta_base)
-            x_ref, _, _, R_v_ref, bler_ref = inner_layer_bitrate_aware(
-                ep.cqi_obs[t],
-                w_ref,
-                ep.distances_2d[t],
-                ep.theta_k,
-                ep.beta_k,
-                R_v_ref_hist,
-                t,
-                bitrates,
-                rb_bandwidth_mhz=cfg.rb_bandwidth_mhz,
-                window_size=cfg.window_size_t0,
-                var_penalty=cfg.var_penalty,
-                distance_boost=cfg.distance_boost,
-                pred_cqi_mean=pred_in,
-                cqi_true_t=ep.cqi_true[t],
-                enable_repair=cfg.enable_repair,
-                obs_mean_cqi=obs_m_all[t] * 15.0,
-                bler_steepness=cfg.bler_steepness,
-                uplink_power_cap=cfg.uplink_power_cap,
-                power_ref_rbs=cfg.power_ref_rbs,
-                eesm_mcs=cfg.eesm_mcs,
-                eesm_beta=cfg.eesm_beta,
-                olla_offsets=olla_ref.offsets if olla_ref is not None else None,
-                rbg_size=cfg.rbg_size,
-            )
-            if olla_ref is not None:
-                olla_ref.update(bler_ref, np.sum(x_ref, axis=1) > 0, rng=rng)
+            # Static-alpha reference (shared by every learner) makes the reward invariant to random (K, N)
+            R_v_ref = ref.step(ep, t, bitrates, pred_in, obs_m_all[t] * 15.0, rng)
 
             R_v_hist[t] = R_v
-            R_v_ref_hist[t] = R_v_ref
             last_rb_share = np.sum(x_tk, axis=1) / float(N)
-            Q_tk, Q_t, _ = compute_video_quality(R_v_hist, t, cfg.window_size_t0, ep.theta_k, ep.beta_k)
-            Q_tk_ref, Q_t_ref, _ = compute_video_quality(R_v_ref_hist, t, cfg.window_size_t0, ep.theta_k, ep.beta_k)
+            Q_tk, _, _ = compute_video_quality(R_v_hist, t, cfg.window_size_t0, ep.theta_k, ep.beta_k)
+            Q_tk_ref, _, _ = compute_video_quality(ref.hist, t, cfg.window_size_t0, ep.theta_k, ep.beta_k)
 
-            outage_k = (R_v <= 0.0).astype(float)
-            outage_ref = (R_v_ref <= 0.0).astype(float)
-            shortfall = np.maximum(cfg.min_quality_threshold - Q_tk, 0.0)
-            shortfall_ref = np.maximum(cfg.min_quality_threshold - Q_tk_ref, 0.0)
-            ep_outages.append(float(np.mean(outage_k)))
-            ep_shortfalls.append(float(np.mean(shortfall)))
-            jfi = jain_fairness_index(Q_tk)
-            jfi_ref = jain_fairness_index(Q_tk_ref)
-            r_vec = (
-                ((Q_t - Q_t_ref) / K) * 2.0
-                + cfg.ppo_fairness_bonus * (jfi - jfi_ref)
-                - 0.20 * agent.lambda_outage * (outage_k - outage_ref)
-                - 0.20 * agent.lambda_quality * (shortfall - shortfall_ref)
+            r_vec, outage_k, shortfall = shaped_reward(
+                cfg, Q_tk, Q_tk_ref, R_v, R_v_ref, agent.lambda_outage, agent.lambda_quality
             )
+            ep_outages.append(float(np.mean(outage_k)))
+            ep_ref_outages.append(float(np.mean(R_v_ref <= 0.0)))
+            ep_shortfalls.append(float(np.mean(shortfall)))
             ep_reward += float(np.mean(r_vec))
             trajectory.append(
                 {
@@ -400,13 +437,13 @@ def train_attention_ppo(
         )
         _, _, _, last_val = agent.act(state_end, deterministic=True)
         p_loss, v_loss = agent.update(trajectory, last_val=last_val)
-        # C4: online dual ascent on outage and minimum-quality multipliers
+        # C4: projected dual ascent on the outage and minimum-quality multipliers (up above target, down below)
         mean_ep_outage = float(np.mean(ep_outages))
         mean_shortfall = float(np.mean(ep_shortfalls)) if ep_shortfalls else 0.0
-        agent.lambda_outage = float(
-            np.clip(agent.lambda_outage + cfg.lagrangian_lr * (mean_ep_outage - cfg.outage_target), 0.05, 4.0)
+        agent.lambda_outage, agent.lambda_quality = update_duals(
+            cfg, agent.lambda_outage, agent.lambda_quality, mean_ep_outage, mean_shortfall,
+            ref_outage=float(np.mean(ep_ref_outages)),
         )
-        agent.lambda_quality = float(np.clip(agent.lambda_quality + cfg.lagrangian_lr * mean_shortfall, 0.0, 4.0))
 
         alpha_arr = np.asarray(ep_alphas)
         records.append(
@@ -418,6 +455,7 @@ def train_attention_ppo(
                 "ppo_mean_alpha": float(np.mean(alpha_arr)),
                 "ppo_alpha_close": float(np.mean(alpha_arr[:, : max(1, K // 4)])),
                 "ppo_alpha_edge": float(np.mean(alpha_arr[:, -max(1, K // 4) :])),
+                "ppo_outage": mean_ep_outage,
                 "lambda_outage": agent.lambda_outage,
                 "lambda_quality": agent.lambda_quality,
             }

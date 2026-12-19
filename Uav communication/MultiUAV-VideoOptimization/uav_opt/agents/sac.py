@@ -1,22 +1,37 @@
-"""C1 Off-Policy Continuous-Alpha Agents: SAC & TD3 (per-UAV permutation-invariant)."""
+"""C1 Off-Policy Continuous-Alpha Agents: SAC, TD3 & DDPG (per-UAV, permutation-invariant).
+
+All three learners use the same state, reward (`shaped_reward`), static-alpha reference
+(`PFRepairReference`), dual-ascent update (`update_duals`) and (K, N) domain randomization as the PPO agent,
+so the comparison between learners differs only in the algorithm.
+"""
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from collections import deque
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 import torch
 from torch import nn
 
-from uav_opt.agents.ppo import AttentionPPOAgent, STATE_FEAT_DIM
+from uav_opt.agents.ppo import (
+    DR_K_CHOICES,
+    DR_N_CHOICES,
+    STATE_FEAT_DIM,
+    AttentionPPOAgent,
+    PFRepairReference,
+    shaped_reward,
+    update_duals,
+)
 from uav_opt.agents.predictor import predict_cqi_sequence
 from uav_opt.channel_a2g import LAWNChannelSimulator
 from uav_opt.config import SimConfig, set_global_seed
 from uav_opt.inner_c3 import inner_layer_bitrate_aware
 from uav_opt.link import OLLAController
-from uav_opt.metrics import jain_fairness_index
 from uav_opt.video import compute_video_quality
+
+_Transition = Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]
 
 
 class PerUAVActor(nn.Module):
@@ -70,7 +85,11 @@ class TwinQCritic(nn.Module):
 
 
 class _OffPolicyBase:
-    """Shared replay buffer and act() interface for SAC and TD3."""
+    """Shared replay buffer, dual multipliers and act() interface for SAC, TD3 and DDPG.
+
+    Fleet size K varies across domain-randomized episodes, so transitions are stored per K and a
+    minibatch is drawn from a single K bucket (chosen proportionally to bucket size).
+    """
 
     def __init__(self, cfg: SimConfig, seed: int = 42, stochastic: bool = True) -> None:
         self.cfg = cfg
@@ -81,16 +100,35 @@ class _OffPolicyBase:
         self.critic_target.load_state_dict(self.critic.state_dict())
         self.actor_opt = torch.optim.Adam(self.actor.parameters(), lr=1e-3)
         self.critic_opt = torch.optim.Adam(self.critic.parameters(), lr=1e-3)
-        self.replay: List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]] = []
-        self.max_replay = 10_000
-        self.batch_size = 32
+        self.replay: Dict[int, Deque[_Transition]] = {}
+        self.max_replay_per_k = 5_000
+        self.batch_size = 64
         self.gamma = cfg.ppo_gamma
         self.tau = 0.01
+        self.lambda_outage = float(cfg.ppo_outage_penalty)
+        self.lambda_quality = 0.0
 
     def store(self, s: np.ndarray, a: np.ndarray, r: np.ndarray, sn: np.ndarray, done: bool) -> None:
-        if len(self.replay) >= self.max_replay:
-            self.replay.pop(0)
-        self.replay.append((s, a, r, sn, float(done)))
+        bucket = self.replay.setdefault(int(s.shape[0]), deque(maxlen=self.max_replay_per_k))
+        bucket.append((s, a, r, sn, float(done)))
+
+    def _sample(self) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Draw one minibatch from a single K bucket; None until enough transitions exist."""
+        sizes = {k: len(b) for k, b in self.replay.items() if len(b) >= self.batch_size}
+        if not sizes:
+            return None
+        ks = list(sizes)
+        probs = np.asarray([sizes[k] for k in ks], dtype=float)
+        k_pick = int(self.rng.choice(ks, p=probs / probs.sum()))
+        bucket = self.replay[k_pick]
+        idx = self.rng.integers(0, len(bucket), size=self.batch_size)
+        batch = [bucket[i] for i in idx]
+        s = torch.from_numpy(np.asarray([b[0] for b in batch], dtype=np.float32))
+        a = torch.from_numpy(np.asarray([b[1] for b in batch], dtype=np.float32))
+        r = torch.from_numpy(np.asarray([b[2] for b in batch], dtype=np.float32))
+        sn = torch.from_numpy(np.asarray([b[3] for b in batch], dtype=np.float32))
+        d = torch.tensor([b[4] for b in batch], dtype=torch.float32).unsqueeze(-1)
+        return s, a, r, sn, d
 
     def _soft_update(self, src: nn.Module, dst: nn.Module) -> None:
         for p, tp in zip(src.parameters(), dst.parameters()):
@@ -117,14 +155,10 @@ class SACAgent(_OffPolicyBase):
         return alphas, alphas, zeros, zeros
 
     def update_step(self) -> Optional[float]:
-        if len(self.replay) < self.batch_size:
+        batch = self._sample()
+        if batch is None:
             return None
-        idx = self.rng.integers(0, len(self.replay), size=self.batch_size)
-        s = torch.from_numpy(np.asarray([self.replay[i][0] for i in idx], dtype=np.float32))
-        a = torch.from_numpy(np.asarray([self.replay[i][1] for i in idx], dtype=np.float32))
-        r = torch.from_numpy(np.asarray([self.replay[i][2] for i in idx], dtype=np.float32))
-        sn = torch.from_numpy(np.asarray([self.replay[i][3] for i in idx], dtype=np.float32))
-        d = torch.tensor([self.replay[i][4] for i in idx], dtype=torch.float32).unsqueeze(-1)
+        s, a, r, sn, d = batch
 
         with torch.no_grad():
             an, log_pn = self.actor.sample(sn)
@@ -170,15 +204,11 @@ class TD3Agent(_OffPolicyBase):
         return a_np, a_np, zeros, zeros
 
     def update_step(self) -> Optional[float]:
-        if len(self.replay) < self.batch_size:
+        batch = self._sample()
+        if batch is None:
             return None
+        s, a, r, sn, d = batch
         self.step_count += 1
-        idx = self.rng.integers(0, len(self.replay), size=self.batch_size)
-        s = torch.from_numpy(np.asarray([self.replay[i][0] for i in idx], dtype=np.float32))
-        a = torch.from_numpy(np.asarray([self.replay[i][1] for i in idx], dtype=np.float32))
-        r = torch.from_numpy(np.asarray([self.replay[i][2] for i in idx], dtype=np.float32))
-        sn = torch.from_numpy(np.asarray([self.replay[i][3] for i in idx], dtype=np.float32))
-        d = torch.tensor([self.replay[i][4] for i in idx], dtype=torch.float32).unsqueeze(-1)
 
         with torch.no_grad():
             an, _ = self.actor_target(sn)
@@ -225,14 +255,10 @@ class DDPGAgent(_OffPolicyBase):
         return a_np, a_np, zeros, zeros
 
     def update_step(self) -> Optional[float]:
-        if len(self.replay) < self.batch_size:
+        batch = self._sample()
+        if batch is None:
             return None
-        idx = self.rng.integers(0, len(self.replay), size=self.batch_size)
-        s = torch.from_numpy(np.asarray([self.replay[i][0] for i in idx], dtype=np.float32))
-        a = torch.from_numpy(np.asarray([self.replay[i][1] for i in idx], dtype=np.float32))
-        r = torch.from_numpy(np.asarray([self.replay[i][2] for i in idx], dtype=np.float32))
-        sn = torch.from_numpy(np.asarray([self.replay[i][3] for i in idx], dtype=np.float32))
-        d = torch.tensor([self.replay[i][4] for i in idx], dtype=torch.float32).unsqueeze(-1)
+        s, a, r, sn, d = batch
 
         with torch.no_grad():
             an, _ = self.actor_target(sn)
@@ -262,7 +288,12 @@ def train_offpolicy_agent(
     predictor: Optional[nn.Module] = None,
     seed: int = 42,
 ) -> Tuple[Any, pd.DataFrame]:
-    """Train DDPG, SAC, or TD3 continuous-alpha agent on fixed-K A2G episodes."""
+    """Train DDPG, SAC, or TD3 on domain-randomized (K, N) A2G episodes.
+
+    Reward, reference scheduler, dual ascent and randomization match `train_attention_ppo`.
+    The history carries both `<algo>_reward` and PPO-compatible `ppo_*` columns so plotting and
+    logging code works for whichever learner `cfg.rl_algo` selects.
+    """
     torch.set_num_threads(1)
     set_global_seed(seed)
     if algo == "sac":
@@ -279,7 +310,9 @@ def train_offpolicy_agent(
 
     records: List[Dict[str, float]] = []
     for ep_idx in range(1, cfg.ppo_episodes + 1):
-        ep = sim.generate(K=cfg.num_uavs, N=cfg.total_rbs, T=cfg.ppo_episode_steps, seed=seed + 7000 + ep_idx)
+        k_dr = int(rng.choice(DR_K_CHOICES))
+        n_dr = int(rng.choice(DR_N_CHOICES))
+        ep = sim.generate(K=k_dr, N=n_dr, T=cfg.ppo_episode_steps, seed=seed + 7000 + ep_idx)
         pred_cqi = (
             predict_cqi_sequence(predictor, ep, cfg.lstm_history)
             if (predictor is not None and cfg.use_predictor)
@@ -288,11 +321,16 @@ def train_offpolicy_agent(
         obs_m_all = np.mean(ep.cqi_obs, axis=2) / 15.0
         T, K, N = ep.cqi_obs.shape
         R_v_hist = np.zeros((T, K), dtype=float)
+        ref = PFRepairReference(cfg, K, T)
         last_rb_share = np.full(K, 1.0 / K, dtype=float)
         olla = OLLAController(K, target_bler=cfg.olla_target_bler, step_up=cfg.olla_step_up) if cfg.olla_enabled else None
 
         ep_reward = 0.0
-        ep_alphas = []
+        ep_alphas: List[np.ndarray] = []
+        ep_outages: List[float] = []
+        ep_ref_outages: List[float] = []
+        ep_shortfalls: List[float] = []
+        c_losses: List[float] = []
         s = AttentionPPOAgent.build_uav_state(
             ep, 0, pred_cqi[0], np.full(K, 0.5), last_rb_share, N, obs_mean_t=obs_m_all[0]
         )
@@ -316,12 +354,20 @@ def train_offpolicy_agent(
             )
             if olla is not None:
                 olla.update(bler, np.sum(x_tk, axis=1) > 0, rng=rng)
+            R_v_ref = ref.step(ep, t, bitrates, pred_in, obs_m_all[t] * 15.0, rng)
+
             R_v_hist[t] = R_v
             last_rb_share = np.sum(x_tk, axis=1) / float(N)
-            Q_tk, Q_t, _ = compute_video_quality(R_v_hist, t, cfg.window_size_t0, ep.theta_k, ep.beta_k)
-            outage_k = (R_v <= 0.0).astype(float)
-            r_vec = (0.85 * (Q_t / K) + 0.15 * Q_tk - 0.30 * cfg.ppo_outage_penalty * outage_k + cfg.ppo_fairness_bonus * jain_fairness_index(Q_tk)).astype(np.float32)
+            Q_tk, _, _ = compute_video_quality(R_v_hist, t, cfg.window_size_t0, ep.theta_k, ep.beta_k)
+            Q_tk_ref, _, _ = compute_video_quality(ref.hist, t, cfg.window_size_t0, ep.theta_k, ep.beta_k)
+            r_vec, outage_k, shortfall = shaped_reward(
+                cfg, Q_tk, Q_tk_ref, R_v, R_v_ref, agent.lambda_outage, agent.lambda_quality
+            )
+            r_vec = r_vec.astype(np.float32)
             ep_reward += float(np.mean(r_vec))
+            ep_outages.append(float(np.mean(outage_k)))
+            ep_ref_outages.append(float(np.mean(R_v_ref <= 0.0)))
+            ep_shortfalls.append(float(np.mean(shortfall)))
 
             nt = min(t + 1, T - 1)
             r_bar_next = np.maximum(np.mean(R_v_hist[max(0, nt - cfg.window_size_t0) : t + 1], axis=0), cfg.rbar_floor)
@@ -331,15 +377,35 @@ def train_offpolicy_agent(
             )
             agent.store(s, alphas.astype(np.float32), r_vec, sn, t == T - 1)
             if t % 4 == 0:
-                agent.update_step()
+                loss = agent.update_step()
+                if loss is not None:
+                    c_losses.append(loss)
             s = sn
 
+        mean_out = float(np.mean(ep_outages))
+        agent.lambda_outage, agent.lambda_quality = update_duals(
+            cfg, agent.lambda_outage, agent.lambda_quality, mean_out, float(np.mean(ep_shortfalls)),
+            ref_outage=float(np.mean(ep_ref_outages)),
+        )
         alpha_arr = np.asarray(ep_alphas)
+        q_len = max(1, K // 4)
         records.append(
             {
                 "episode": ep_idx,
                 f"{algo}_reward": ep_reward,
                 f"{algo}_mean_alpha": float(np.mean(alpha_arr)),
+                "ppo_reward": ep_reward,
+                "ppo_policy_loss": 0.0,
+                "ppo_value_loss": float(np.mean(c_losses)) if c_losses else 0.0,
+                "ppo_mean_alpha": float(np.mean(alpha_arr)),
+                "ppo_alpha_close": float(np.mean(alpha_arr[:, :q_len])),
+                "ppo_alpha_edge": float(np.mean(alpha_arr[:, -q_len:])),
+                "ppo_outage": mean_out,
+                "lambda_outage": agent.lambda_outage,
+                "lambda_quality": agent.lambda_quality,
             }
         )
-    return agent, pd.DataFrame(records)
+
+    history_df = pd.DataFrame(records)
+    history_df["ppo_reward_ma"] = history_df["ppo_reward"].rolling(8, min_periods=1).mean()
+    return agent, history_df
