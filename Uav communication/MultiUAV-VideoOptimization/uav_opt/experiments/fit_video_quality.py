@@ -13,6 +13,7 @@ The CSV needs one row per (class, bitrate) measurement. Quality must be on the s
 from __future__ import annotations
 
 import argparse
+import json
 from typing import Dict, Tuple
 
 import numpy as np
@@ -50,6 +51,7 @@ def main() -> int:
     parser.add_argument("--rate-col", default="rate_mbps")
     parser.add_argument("--quality-col", default="quality")
     parser.add_argument("--class-col", default=None, help="Column naming the content class (one fit per class)")
+    parser.add_argument("--json", default=None, help="Write the fits to this JSON file, loadable by the simulator")
     args = parser.parse_args()
 
     df = pd.read_csv(args.csv)
@@ -58,6 +60,10 @@ def main() -> int:
     for name, (theta, beta, rmse) in fits.items():
         print(f'    "{name}": ({theta:.3f}, {beta:.1f}),  # RMSE {rmse:.4f}')
     print("}")
+    if args.json:
+        with open(args.json, "w", encoding="utf-8") as fh:
+            json.dump({n: {"theta": th, "beta": bt, "rmse": rm} for n, (th, bt, rm) in fits.items()}, fh, indent=2)
+        print(f"Saved -> {args.json}\nUse it with: set UAV_VIDEO_PROFILES={args.json}  (then run main.py as usual)")
     return 0
 
 

@@ -48,6 +48,7 @@ def inner_layer_bitrate_aware(
     swap_donors: int = 2,
     polish_iters: int = 0,
     init_owner: Optional[np.ndarray] = None,
+    seed_rr_frac: float = 0.0,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """C3 Bitrate-Aware Inner Layer: Variance Filter + Slack Reclaim + Knapsack Bundling.
 
@@ -114,6 +115,13 @@ def inner_layer_bitrate_aware(
     if init_owner is not None:
         # Start the repair from an externally chosen allocation (e.g. Round Robin) instead of the weighted argmax
         winners = np.asarray(init_owner, dtype=int)
+    elif seed_rr_frac > 0.0 and rbg_size <= 1:
+        # Hybrid start: an evenly interleaved fraction of RBs goes to the rotating Round-Robin owner (a guaranteed
+        # share per UAV), the rest to the weighted argmax. A scalar/per-UAV alpha alone cannot express this equal split.
+        f = min(float(seed_rr_frac), 1.0)
+        rr_owner = (t * N + n_idx_arr) % K
+        take_rr = ((n_idx_arr + 1) * f).astype(int) > (n_idx_arr * f).astype(int)
+        winners = np.where(take_rr, rr_owner, winners)
     winners_list = winners.tolist()
 
     if not enable_repair:

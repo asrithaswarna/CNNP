@@ -393,6 +393,7 @@ def train_attention_ppo(
                 pred_cqi_mean=pred_in,
                 cqi_true_t=ep.cqi_true[t],
                 enable_repair=cfg.enable_repair,
+                seed_rr_frac=cfg.rr_seed_frac,
                 obs_mean_cqi=obs_m_all[t] * 15.0,
                 bler_steepness=cfg.bler_steepness,
                 uplink_power_cap=cfg.uplink_power_cap,

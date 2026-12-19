@@ -233,6 +233,7 @@ def evaluate_scheduler(
                 distance_boost=cfg.distance_boost, pred_cqi_mean=None,
                 cqi_true_t=cqi_true_use,
                 enable_repair=True, prev_sum_k=win_prev_sum,
+                seed_rr_frac=cfg.rr_seed_frac,
                 bler_steepness=cfg.bler_steepness,
                 uplink_power_cap=use_cap,
                 power_ref_rbs=cfg.power_ref_rbs,
@@ -243,7 +244,9 @@ def evaluate_scheduler(
             )
             dqn_reward_prev = float(Q_t_hist[t - 1]) if t > 0 else 0.0
 
-        elif mode in ("PF + C3 Repair", "RR + C3 Repair", "PF + Filter (No Repair)", "RR + Filter (No Repair)"):
+        elif mode in (
+            "PF + C3 Repair", "RR + C3 Repair", "PF + Filter (No Repair)", "RR + Filter (No Repair)",
+        ):
             # Same inner layer as DQN+C3 with a fixed non-learning allocation rule (fair baseline).
             # "+ Filter (No Repair)" keeps the variance filter and distance boost but disables the repair
             # stages, so (C3 Repair) - (Filter, No Repair) isolates the gain of the repair step itself.
@@ -301,6 +304,7 @@ def evaluate_scheduler(
                 pred_cqi_mean=pred_in if (use_pred and cfg.predictor_in_weights) else None,
                 cqi_true_t=cqi_true_use,
                 enable_repair=cfg.enable_repair,
+                seed_rr_frac=cfg.rr_seed_frac,
                 obs_mean_cqi=obs_mean_raw,
                 prev_sum_k=win_prev_sum,
                 bler_steepness=cfg.bler_steepness,

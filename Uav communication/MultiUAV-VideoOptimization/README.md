@@ -4,11 +4,13 @@ Implementation, reproduction and extension of Mao, Wu and Shen, *"Learning-Based
 
 **Main finding.** A scheduler-agnostic *ladder-aware repair step* (C3) recovers quantization waste at the base station. It improves video quality by 16 to 31 percent over PF, Round Robin and the paper's DQN on a 3GPP air-to-ground channel, and cuts outage from 67 - 82 percent to 18 - 34 percent. A learned fairness exponent adds only about 1 percent on top. Per-UAV attention-PPO (C1) and the LSTM channel predictor (C2) did not help and are reported as negative results.
 
+**What the paper can claim.** See [`docs/claims.md`](docs/claims.md). In the full 5-training-seed run `p4_journal3`, C3 is the main contribution (+9.2 quality over filter-only, +8.2 for DQN + C3 over the base DQN). RR + C3 Repair is the strongest method (39.68) and the attention-PPO is 1.48 below it (p = 0.001). C1, C2, C4 and C5 show no significant gain as ablations.
+
 ## 1. Project layout
 
 ```text
 main.py                         CLI entry point (phases 0-5)
-test_simulation.py              17 pytest tests
+test_simulation.py              28 pytest tests
 requirements.txt                pinned dependencies
 docs/assumptions.md             every modelling choice the paper leaves open, with measured sensitivities
 uav_opt/
@@ -28,7 +30,7 @@ simulation.py                   thin compatibility shim
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q            # expect: 17 passed
+python -m pytest -q            # expect: 28 passed
 ```
 
 ## 3. Reproduce the results
@@ -122,3 +124,6 @@ Repair gain (all p < 0.001): RR +7.6, PF +9.5, DQN +5.6. DQN + C3 beats RR + C3 
 - Step 7 (C3 evidence): `python -m uav_opt.experiments.sensitivity gap` compares the repair step with the DP and Lagrangian upper bounds on the error-free channel. The repair closes about 10% of the one-step gap between greedy and the DP bound (4.7% CI), so it is a good heuristic, not an optimal solver.
 - Steps 10/11 (long runs): `--resume` saves each trained model to `<run>/ckpt/` as it finishes, and a rerun with the same `--run-id` skips saved models. A changed config refuses to reuse the checkpoints.
 - Recommended full run: `python main.py --scenario a2g --phase 4 --training-seeds 5 --resume --no-show --run-id p4_journal3`.
+- Paired table: Phase 4 now also tests Attention-PPO against RR + C3 Repair, and RR + C3 Repair against PF + C3 Repair and DQN + C3 Repair. It also tests Attention-PPO against scalar-alpha PPO, plain MLP PPO, DDPG, SAC and TD3, and DDPG against RR + C3 Repair. Pairs between two deterministic methods (e.g. RR + C3 vs PF + C3) have a degenerate interval over training runs; use `significance_paired.csv` (over channel seeds) for those.
+- Hybrid start `--rr-seed-frac F` (default 0 = off): a fraction F of RBs goes to the rotating Round-Robin owner before the repair, in the learned and DQN + C3 policies. In short diagnostic runs, PPO with F = 0.75 matched RR + C3 within +0.2 quality. It has not been run in a full Phase 4 and is not part of `p4_journal3`.
+- Measured video model: `--video-profiles profiles.json` (output of `fit_video_quality --json`) or the `UAV_VIDEO_PROFILES` environment variable replaces the synthetic (theta, beta). Fill `docs/video_measurements_template.csv` with real VMAF/SSIM data. None is bundled.

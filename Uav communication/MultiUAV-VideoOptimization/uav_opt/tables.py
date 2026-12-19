@@ -52,6 +52,30 @@ VIDEO_COMPLEXITY_PROFILES: Dict[str, Tuple[float, float]] = {
     "High (Dense Urban)": (1.150, 105.0),
 }
 
+
+def load_video_profiles(path: str) -> Dict[str, Tuple[float, float]]:
+    """Load fitted per-class (theta, beta) from the JSON written by `fit_video_quality --json`.
+
+    Replace the synthetic defaults in place, so every module sharing `VIDEO_COMPLEXITY_PROFILES` sees the fitted
+    values. Call it before generating channel episodes.
+    """
+    import json
+
+    with open(path, "r", encoding="utf-8") as fh:
+        raw = json.load(fh)
+    profiles = {str(k): (float(v["theta"]), float(v["beta"])) for k, v in raw.items()}
+    if not profiles or any(th <= 0.0 or bt <= 0.0 for th, bt in profiles.values()):
+        raise ValueError(f"{path}: need at least one class with positive theta and beta")
+    VIDEO_COMPLEXITY_PROFILES.clear()
+    VIDEO_COMPLEXITY_PROFILES.update(profiles)
+    return dict(VIDEO_COMPLEXITY_PROFILES)
+
+
+import os as _os  # noqa: E402
+
+if _os.environ.get("UAV_VIDEO_PROFILES"):
+    load_video_profiles(_os.environ["UAV_VIDEO_PROFILES"])
+
 # Standard Base Paper deployment rings (m)
 DISTANCES_M = (400.0, 800.0, 1200.0, 1600.0)
 

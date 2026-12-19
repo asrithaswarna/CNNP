@@ -50,6 +50,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--workers", type=int, default=None, help="Phase 4 training processes (default: CPU cores - 2; 1 = sequential).")
     parser.add_argument("--resume", action="store_true", help="Phase 4: save each trained model to <run>/ckpt and skip models already saved there (rerun with the same --run-id after an interruption).")
     parser.add_argument("--cqi-delay", type=int, default=2, help="CQI feedback reporting delay in TTIs (a2g).")
+    parser.add_argument("--rr-seed-frac", type=float, default=0.0, help="Share of RBs seeded to the rotating Round-Robin owner before C3 repair in the learned/DQN+C3 policies (0 = off).")
+    parser.add_argument("--video-profiles", type=str, default="", help="JSON from fit_video_quality --json with measured per-class (theta, beta); replaces the synthetic defaults.")
     # Extension C1-C5 ablation switches
     parser.add_argument("--rl-algo", choices=("ppo", "sac", "td3", "ddpg"), default="ppo", help="C1 continuous-alpha RL algorithm.")
     parser.add_argument("--no-attention", action="store_true", help="C1 ablation: disable self-attention (plain MLP).")
@@ -110,6 +112,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.training_seeds is not None and args.training_seeds <= 0:
         print("Error: training-seeds must be positive.", file=sys.stderr)
         return 1
+    if args.video_profiles:
+        import os
+
+        from uav_opt.tables import load_video_profiles
+
+        # The env var is inherited by the spawned Phase 4 worker processes, which re-import tables.py
+        os.environ["UAV_VIDEO_PROFILES"] = os.path.abspath(args.video_profiles)
+        print(f"Video (theta, beta) profiles: {load_video_profiles(os.environ['UAV_VIDEO_PROFILES'])}")
 
     t_pipeline_start = time.perf_counter()
     run_id = args.run_id or f"{args.scenario}_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
@@ -147,6 +157,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cqi_est_error_std=0.0 if args.scenario == "paper" else 0.45,
         content_aware=False if (args.scenario == "paper" or args.no_content_aware) else True,
         rl_algo=args.rl_algo,
+        rr_seed_frac=args.rr_seed_frac,
         use_attention=not args.no_attention,
         ppo_scalar_alpha=args.scalar_alpha,
         predictor_type=args.predictor_type,

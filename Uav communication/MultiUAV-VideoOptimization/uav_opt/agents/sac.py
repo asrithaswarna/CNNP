@@ -346,7 +346,7 @@ def train_offpolicy_agent(
                 R_v_hist, t, bitrates, rb_bandwidth_mhz=cfg.rb_bandwidth_mhz,
                 window_size=cfg.window_size_t0, var_penalty=cfg.var_penalty,
                 distance_boost=cfg.distance_boost, pred_cqi_mean=pred_in,
-                cqi_true_t=ep.cqi_true[t], enable_repair=cfg.enable_repair,
+                cqi_true_t=ep.cqi_true[t], enable_repair=cfg.enable_repair, seed_rr_frac=cfg.rr_seed_frac,
                 obs_mean_cqi=obs_m_all[t] * 15.0, bler_steepness=cfg.bler_steepness,
                 uplink_power_cap=cfg.uplink_power_cap, power_ref_rbs=cfg.power_ref_rbs,
                 eesm_mcs=cfg.eesm_mcs, eesm_beta=cfg.eesm_beta,

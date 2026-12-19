@@ -1,0 +1,9 @@
+content_class,rate_mbps,quality
+Low (Static/Rural),,
+Medium (Traffic),,
+High (Dense Urban),,
+# Fill one row per (class, bitrate) with MEASURED quality, then delete these comment lines.
+# Encode each of your video clips at >= 6 bitrates in 0.33..10 Mbps, compute VMAF (or SSIM),
+# and rescale to the simulator's per-UAV scale: quality = vmaf / 100 * Q_max (the base paper's Q_max is about 3.0 at 10 Mbps).
+# Then run:  python -m uav_opt.experiments.fit_video_quality measurements.csv --class-col content_class --json profiles.json
+# And evaluate with:  set UAV_VIDEO_PROFILES=profiles.json

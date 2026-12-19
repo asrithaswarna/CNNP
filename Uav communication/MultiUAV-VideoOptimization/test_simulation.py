@@ -431,3 +431,41 @@ def test_phase4_checkpoint_resume_skips_saved_models(tmp_path):
     assert p4._ckpt_call(tmp_path, "a", fn, 99) == {"v": 3}  # loaded from disk, not recomputed
     assert calls == [3]
     assert p4._ckpt_call(None, "a", fn, 5) == {"v": 5}  # no checkpoint dir: always compute
+
+
+def test_seed_rr_frac_keeps_ofdma_and_changes_start() -> None:
+    rng = np.random.default_rng(5)
+    K, N = 8, 24
+    bt = SimConfig().discrete_bitrates()
+    theta_k, beta_k = np.full(K, 0.976), np.full(K, 143.2)
+    dists = np.array([400.0, 800.0, 1200.0, 1600.0] * 2)
+    R_v_hist = np.zeros((4, K), dtype=float)
+    cqi = rng.integers(2, 15, size=(K, N))
+    w = np.array([8.0, 1, 1, 1, 1, 1, 1, 1])  # one UAV dominates the weighted argmax
+    x0 = inner_layer_bitrate_aware(cqi, w, dists, theta_k, beta_k, R_v_hist, 0, bt, enable_repair=False)[0]
+    x1 = inner_layer_bitrate_aware(
+        cqi, w, dists, theta_k, beta_k, R_v_hist, 0, bt, enable_repair=False, seed_rr_frac=0.75
+    )[0]
+    assert np.all(x1.sum(axis=0) == 1)
+    assert x1.sum(axis=1).max() < x0.sum(axis=1).max()  # RR share caps the dominant UAV's RBs
+    xr = inner_layer_bitrate_aware(
+        cqi, w, dists, theta_k, beta_k, R_v_hist, 0, bt, enable_repair=True, seed_rr_frac=0.75
+    )[0]
+    assert np.all(xr.sum(axis=0) == 1)
+
+
+def test_load_video_profiles_roundtrip_and_validation(tmp_path) -> None:
+    from uav_opt import tables
+
+    saved = dict(tables.VIDEO_COMPLEXITY_PROFILES)
+    try:
+        good = tmp_path / "p.json"
+        good.write_text(json.dumps({"A": {"theta": 0.9, "beta": 120.0}}), encoding="utf-8")
+        assert tables.load_video_profiles(str(good)) == {"A": (0.9, 120.0)}
+        bad = tmp_path / "b.json"
+        bad.write_text(json.dumps({"A": {"theta": -1.0, "beta": 120.0}}), encoding="utf-8")
+        with pytest.raises(ValueError):
+            tables.load_video_profiles(str(bad))
+    finally:
+        tables.VIDEO_COMPLEXITY_PROFILES.clear()
+        tables.VIDEO_COMPLEXITY_PROFILES.update(saved)

@@ -43,6 +43,8 @@ class SimConfig:
     harq_rtt_ttis: int = 4                 # HARQ round-trip time (TTIs)
     harq_chase_gain: float = 0.5           # Chase-combining BLER reduction per retx
     harq_uses_rbs: bool = True             # Retransmissions occupy RBs (False = free retransmissions, optimistic)
+    rr_seed_frac: float = 0.0              # Share of RBs seeded to the rotating Round-Robin owner before repair (0 = off)
+
     cqi_delay_ttis: int = 2                # CQI feedback reporting delay tau (TTIs)
     cqi_est_error_std: float = 0.45        # CQI estimation noise std (CQI units)
     bler_steepness: float = 4.5            # Logistic BLER slope when R^{MCS} > R^{CQI,true}
