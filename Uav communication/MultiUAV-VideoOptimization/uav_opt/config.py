@@ -44,6 +44,8 @@ class SimConfig:
     harq_chase_gain: float = 0.5           # Chase-combining BLER reduction per retx
     harq_uses_rbs: bool = True             # Retransmissions occupy RBs (False = free retransmissions, optimistic)
     rr_seed_frac: float = 0.0              # Share of RBs seeded to the rotating Round-Robin owner before repair (0 = off)
+    rb_cap_factor: float = 1.5             # Per-UAV RB cap = ceil(factor * N / K) in the C3 inner layer (0 = off, >= 1 to enable)
+    cqi_backoff: float = 0.0               # Conservative CQI back-off (CQI steps) in the C3 planning table, applied to every C3 policy alike
 
     cqi_delay_ttis: int = 2                # CQI feedback reporting delay tau (TTIs)
     cqi_est_error_std: float = 0.45        # CQI estimation noise std (CQI units)
@@ -55,7 +57,12 @@ class SimConfig:
     max_bitrate_mbps: float = 10.0         # Maximum discrete video bitrate c_S (Mbps)
     theta_base: float = 0.976              # Base Paper global theta
     beta_base: float = 143.2               # Base Paper global beta
-    content_aware: bool = True             # Enable C4 per-UAV (theta_k, beta_k)
+    content_aware: bool = True             # C4: the SCHEDULER may use per-UAV (theta_k, beta_k); the true quality model is unchanged
+    content_hetero: float = 1.0            # TRUE content heterogeneity: 0 = all Medium, 1 = shipped class table, 2 = double spread
+    content_dynamic: bool = False          # TRUE scene changes: each UAV re-draws its content class over time
+    content_dwell_ttis: int = 150          # Mean TTIs between scene changes when content_dynamic
+    content_report_delay_ttis: int = 0     # The scheduler sees the content profile as of t - delay (0 = instantaneous)
+    content_weight_power: float = 0.0      # PF/DQN + C3 baselines: weight_k *= (visible theta_k / theta_base)^p (the learners always use p = 1)
 
     # --- Simulation & Evaluation Horizons ---
     eval_steps: int = 1000                 # TTIs per evaluation run
@@ -107,13 +114,23 @@ class SimConfig:
     ppo_episodes: int = 1500               # Domain-randomized training episodes (>=1500)
     ppo_episode_steps: int = 120           # TTIs per PPO rollout
     ppo_outage_penalty: float = 0.2        # Initial Lagrangian outage penalty weight (1.25 over-penalised outage)
-    ppo_fairness_bonus: float = 1.0        # Jain's fairness reward weight
+    ppo_fairness_bonus: float = 0.2        # Jain's fairness reward weight
+    ppo_rich_state: bool = True            # C1: add gap-to-next-level / RBs-needed / outage / waste / marginal-gain / shortfall features
+    ppo_credit: str = "fleet"              # C1 reward credit: "fleet" (shared gain, original), "own", or "mixed"
+    ppo_priority_gain: float = 0.5         # C1 bounded per-UAV priority exponent adjustment beta_{t,k} in [-gain, +gain] (0 = off)
+    ppo_ref_mode: str = "pf"               # C1 reward baseline: "pf" (PF+C3) or "rr" (RR+C3)
 
     # --- C2: Channel Predictor Switch ---
     use_predictor: bool = True             # C2 on/off switch
     predictor_type: str = "lstm"           # "lstm" or "transformer"
     predictor_horizon: int = 3             # P: future TTIs predicted from the last H reports
     predictor_in_weights: bool = True      # Feed predictions into inner-layer weights
+    predictor_train_diverse: bool = True   # C2: train across speeds / altitudes / CQI delays / noise levels (False = single default condition)
+    predictor_train_episodes: int = 0      # C2 training episodes (0 = legacy: 1 or 4 depending on lstm_epochs)
+    predictor_uncertainty_k: float = 0.5   # C2 conservative uncertainty margin on upward CQI corrections (0 = off)
+    predictor_up_gain: float = 0.30        # C2 upward CQI correction scale (conservative to avoid BLER spikes)
+    predictor_down_gain: float = 0.80      # C2 downward CQI correction scale (proactive fade protection)
+    predictor_multistep_blend: float = 0.25 # C2 blend of h=1..P-1 future trend into planning forecast
 
     # --- C3: Bitrate-Aware Inner Layer Hyperparameters ---
     enable_repair: bool = True             # C3 repair on/off switch
@@ -121,6 +138,7 @@ class SimConfig:
     bitrate_hysteresis_mbps: float = 0.0   # Hysteresis threshold to reduce bitrate switches/s
     var_penalty: float = 0.08              # Adaptive signal variance filter penalty
     distance_boost: float = 0.30           # Mild edge compensation factor
+    content_marginal_c3: bool = True       # C4: use marginal quality gain (theta / r_bar) & Q_min shortfall in C3 priority/swap
 
     # --- C4: Outage / Minimum-Quality Lagrangian Constraint ---
     outage_target: float = 0.10            # Target fleet outage ratio

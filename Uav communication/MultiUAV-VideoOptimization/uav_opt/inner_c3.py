@@ -16,6 +16,24 @@ _UAV_ARANGE_CACHE: Dict[int, np.ndarray] = {}
 _single_uav_rate = single_uav_rate
 _get_bitrate_meta = get_bitrate_meta
 
+def _capped_winners(w_rb: np.ndarray, quota: int) -> np.ndarray:
+    """Greedy RB owner assignment with at most `quota` RBs per UAV (highest weighted values first)."""
+    K, N = w_rb.shape
+    order = np.argsort(-w_rb, axis=None, kind="stable").tolist()
+    owner = np.full(N, -1, dtype=int)
+    count = [0] * K
+    left = N
+    for flat in order:
+        k, n = divmod(flat, N)
+        if owner[n] < 0 and count[k] < quota:
+            owner[n] = k
+            count[k] += 1
+            left -= 1
+            if left == 0:
+                break
+    return owner
+
+
 def inner_layer_bitrate_aware(
     cqi_obs_t: np.ndarray,
     weights_k: np.ndarray,
@@ -49,6 +67,13 @@ def inner_layer_bitrate_aware(
     polish_iters: int = 0,
     init_owner: Optional[np.ndarray] = None,
     seed_rr_frac: float = 0.0,
+    rb_cap_factor: float = 0.0,
+    pred_cqi_std: Optional[np.ndarray] = None,
+    pred_uncertainty_k: float = 0.5,
+    pred_up_gain: float = 0.30,
+    pred_down_gain: float = 0.80,
+    content_marginal_c3: bool = False,
+    min_quality_threshold: float = 0.5,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """C3 Bitrate-Aware Inner Layer: Variance Filter + Slack Reclaim + Knapsack Bundling.
 
@@ -77,10 +102,20 @@ def inner_layer_bitrate_aware(
         _RB_ARANGE_CACHE[N] = n_idx_arr
 
     # Channel calibration via (K, 16) LUT instead of interpolating all (K, N) entries
-    if pred_cqi_mean is not None:
+    if pred_cqi_mean is not None or cqi_backoff != 0.0:
         obs_mean = cqi_obs_t.mean(axis=1) if obs_mean_cqi is None else obs_mean_cqi
-        delta_pred = np.clip(pred_cqi_mean - obs_mean, -3.0, 3.0)
-        c_lut = np.clip(_CQI_IDX_ROW + (np.clip(0.80 * delta_pred, -1.5, 1.0) - cqi_backoff)[:, None], 1.0, 14.999999)
+        if pred_cqi_mean is not None:
+            raw_delta = np.clip(pred_cqi_mean - obs_mean, -3.0, 3.0)
+            if pred_cqi_std is not None:
+                conf = 1.0 / (1.0 + np.square(pred_cqi_std))
+                adj_up = np.maximum(raw_delta - pred_uncertainty_k * pred_cqi_std, 0.0) * pred_up_gain * conf
+            else:
+                adj_up = np.maximum(raw_delta, 0.0) * pred_up_gain
+            adj_dn = np.minimum(raw_delta, 0.0) * pred_down_gain
+            adj = np.clip(adj_up + adj_dn, -1.5, 1.0)
+        else:
+            adj = np.zeros(K)
+        c_lut = np.clip(_CQI_IDX_ROW + (adj - cqi_backoff)[:, None], 1.0, 14.999999)
         i0 = c_lut.astype(int)
         se_lut = CQI_SE_TABLE[i0] + (c_lut - i0) * _CQI_SE_DIFF[i0]
         r_cqi_plan = se_lut[k_idx, cqi_obs_t]
@@ -112,6 +147,11 @@ def inner_layer_bitrate_aware(
             winners[g0:g1] = int(np.argmax(np.sum(w_rb[:, g0:g1], axis=1)))
     else:
         winners = np.argmax(w_lut[k_idx, cqi_obs_t], axis=0)
+    if init_owner is None and rb_cap_factor > 0.0 and rbg_size <= 1:
+        # Bounded per-UAV share: no UAV may take more than ceil(rb_cap_factor * N / K) RBs. Without a cap the
+        # weighted argmax lets a few UAVs hog the band (PF outage ~43 percent); the cap keeps the weighted,
+        # channel-aware choice of WHICH RBs each UAV gets.
+        winners = _capped_winners(w_lut[k_idx, cqi_obs_t], int(math.ceil(max(rb_cap_factor, 1.0) * N / K)))
     if init_owner is not None:
         # Start the repair from an externally chosen allocation (e.g. Round Robin) instead of the weighted argmax
         winners = np.asarray(init_owner, dtype=int)
@@ -352,7 +392,12 @@ def inner_layer_bitrate_aware(
                             while m_idx < 27 and mcs_se_tup[m_idx + 1] <= avg_se + 1e-9:
                                 m_idx += 1
                         if m_idx >= 0 and mcs_se_tup[m_idx] * cnt >= tc_se_req:
-                            mult = starved_bonus if R_v[k] <= 0.0 else 1.0
+                            if R_v[k] <= 0.0:
+                                mult = 2.5 if content_marginal_c3 else starved_bonus
+                            elif content_marginal_c3 and q_curr[k] < min_quality_threshold:
+                                mult = 1.0 + 0.8 * (min_quality_threshold - q_curr[k]) / max(min_quality_threshold, 1e-6)
+                            else:
+                                mult = 1.0
                             bundles.append(((dq_k / len(b_rbs)) * mult, k, b_rbs, se_acc))
                             found = True
                             break

@@ -8,8 +8,13 @@ from typing import Any, Dict, Optional
 import numpy as np
 
 from uav_opt.agents.dqn import BasePaperDQNAgent
-from uav_opt.agents.ppo import AttentionPPOAgent
-from uav_opt.agents.predictor import ChannelPredictorLSTM, predict_cqi_sequence
+from uav_opt.agents.ppo import AttentionPPOAgent, RichStateTracker, visible_profiles
+from uav_opt.agents.predictor import (
+    ChannelPredictorLSTM,
+    effective_cqi_forecast,
+    predict_cqi_sequence,
+    predict_cqi_with_uncertainty,
+)
 from uav_opt.channel_a2g import ChannelEpisode
 from uav_opt.config import SimConfig
 from uav_opt.inner_base import inner_layer_base
@@ -67,11 +72,12 @@ def evaluate_scheduler(
     x_history = np.zeros((T, K, N), dtype=int)
     alpha_hist = np.zeros((T, K), dtype=float)
 
-    pred_cqi = (
-        predict_cqi_sequence(predictor, ep, cfg.lstm_history)
-        if (predictor is not None and cfg.use_predictor and mode == "Proposed (C1-C5)")
-        else np.mean(ep.cqi_obs, axis=2)
-    )
+    if predictor is not None and cfg.use_predictor and mode == "Proposed (C1-C5)":
+        _pred_h, _pred_u = predict_cqi_with_uncertainty(predictor, ep, cfg.lstm_history)
+        pred_cqi, pred_std = effective_cqi_forecast(_pred_h, _pred_u, cfg.predictor_multistep_blend)
+    else:
+        pred_cqi = np.mean(ep.cqi_obs, axis=2)
+        pred_std = None
     obs_mean_all = np.mean(ep.cqi_obs, axis=2) / 15.0
     obs_mean_raw_all = obs_mean_all * 15.0
     if ppo_agent is not None and hasattr(ppo_agent, "net") and ppo_agent.net.training:
@@ -110,7 +116,12 @@ def evaluate_scheduler(
         else None
     )
 
+    rich = RichStateTracker(cfg, K, N, bt_grid) if (cfg.ppo_rich_state and ppo_agent is not None) else None
+
     for t in range(T):
+        # C4: decisions use the scheduler-visible profile, quality is always scored with the TRUE profile.
+        th_v, bt_v = visible_profiles(ep, t, cfg)
+        th_true, bt_true = ep.true_at(t)
         sum_prev_full = win_prev_sum + R_v_hist[t - W] if t >= W else win_prev_sum
         win_cnt = min(t, W)
         r_bar_prev = np.full(K, 0.5, dtype=float) if t == 0 else np.maximum(sum_prev_full * (1.0 / win_cnt), cfg.rbar_floor)
@@ -210,8 +221,8 @@ def evaluate_scheduler(
             R_v_ref_hist[t] = R_v_ref
             win_ref_sum = win_ref_sum + R_v_ref - (R_v_ref_hist[t - (W - 1)] if W > 1 and t >= W - 1 else 0.0)
             R_v_hist[t] = R_v
-            _, Q_curr_tmp, _ = compute_video_quality(R_v_hist, t, W, ep.theta_k, ep.beta_k)
-            _, Q_ref_tmp, _ = compute_video_quality(R_v_ref_hist, t, W, ep.theta_k, ep.beta_k)
+            _, Q_curr_tmp, _ = compute_video_quality(R_v_hist, t, W, th_true, bt_true)
+            _, Q_ref_tmp, _ = compute_video_quality(R_v_ref_hist, t, W, th_true, bt_true)
             dqn_reward_prev = float(Q_curr_tmp - Q_ref_tmp)
 
         elif mode in ("Ablation: DQN + C3 Repair", "DQN (C3-trained) + C3 Repair"):
@@ -225,15 +236,15 @@ def evaluate_scheduler(
             alpha_t = float(dqn_agent_use.alpha_grid[a_idx])
             dqn_alpha_prev = alpha_t
             alpha_hist[t] = alpha_t
-            weights = r_bar_prev ** (-alpha_t)
+            weights = (r_bar_prev ** (-alpha_t)) * ((th_v / cfg.theta_base) ** cfg.content_weight_power)
             x_tk, _, R_mcs, R_v, bler = inner_layer_bitrate_aware(
-                cqi_obs_t, weights, ep.distances_2d[t], ep.theta_k, ep.beta_k,
+                cqi_obs_t, weights, ep.distances_2d[t], th_v, bt_v,
                 R_v_hist, t, bt_grid, rb_bandwidth_mhz=cfg.rb_bandwidth_mhz,
                 window_size=cfg.window_size_t0, var_penalty=cfg.var_penalty,
                 distance_boost=cfg.distance_boost, pred_cqi_mean=None,
                 cqi_true_t=cqi_true_use,
                 enable_repair=True, prev_sum_k=win_prev_sum,
-                seed_rr_frac=cfg.rr_seed_frac,
+                seed_rr_frac=cfg.rr_seed_frac, rb_cap_factor=cfg.rb_cap_factor, cqi_backoff=cfg.cqi_backoff,
                 bler_steepness=cfg.bler_steepness,
                 uplink_power_cap=use_cap,
                 power_ref_rbs=cfg.power_ref_rbs,
@@ -252,16 +263,17 @@ def evaluate_scheduler(
             # stages, so (C3 Repair) - (Filter, No Repair) isolates the gain of the repair step itself.
             is_rr = mode.startswith("RR")
             repair_on = mode.endswith("C3 Repair")
-            weights = np.ones(K, dtype=float) if is_rr else r_bar_prev ** (-1.0)
+            weights = np.ones(K, dtype=float) if is_rr else (r_bar_prev ** (-1.0)) * ((th_v / cfg.theta_base) ** cfg.content_weight_power)
             rr_owner = (t * N + np.arange(N_eff)) % K if is_rr else None
             alpha_hist[t] = -1.0 if is_rr else 1.0
             x_tk, _, R_mcs, R_v, bler = inner_layer_bitrate_aware(
-                cqi_obs_t, weights, ep.distances_2d[t], ep.theta_k, ep.beta_k,
+                cqi_obs_t, weights, ep.distances_2d[t], th_v, bt_v,
                 R_v_hist, t, bt_grid, rb_bandwidth_mhz=cfg.rb_bandwidth_mhz,
                 window_size=cfg.window_size_t0, var_penalty=cfg.var_penalty,
                 distance_boost=cfg.distance_boost, pred_cqi_mean=None,
                 cqi_true_t=cqi_true_use,
                 enable_repair=repair_on, prev_sum_k=win_prev_sum,
+                rb_cap_factor=cfg.rb_cap_factor, cqi_backoff=cfg.cqi_backoff,
                 bler_steepness=cfg.bler_steepness,
                 uplink_power_cap=use_cap,
                 power_ref_rbs=cfg.power_ref_rbs,
@@ -270,6 +282,8 @@ def evaluate_scheduler(
                 olla_offsets=olla_off,
                 rbg_size=cfg.rbg_size,
                 init_owner=rr_owner,
+                content_marginal_c3=cfg.content_marginal_c3,
+                min_quality_threshold=cfg.min_quality_threshold,
             )
 
         elif mode in (
@@ -281,19 +295,26 @@ def evaluate_scheduler(
             use_pred = mode == "Proposed (C1-C5)" and cfg.use_predictor
             obs_mean_raw = obs_mean_raw_all[t]
             pred_in = pred_cqi[t] if use_pred else obs_mean_raw
+            pred_std_in = pred_std[t] if (use_pred and pred_std is not None) else None
             state_t = AttentionPPOAgent.build_uav_state(
                 ep, t, pred_in, r_bar_prev, last_rb_share, N,
                 obs_mean_t=obs_mean_all[t], obs_mean_prev=obs_mean_all[t - 1] if t > 0 else None,
+                theta_vis=th_v, beta_vis=bt_v,
+                extra=rich.features(th_v, r_bar_prev) if rich is not None else None,
             )
-            alphas, _, _, _ = ppo_agent.act(state_t, deterministic=True)
+            if hasattr(ppo_agent, "act_with_priority"):
+                alphas, prio_mult, _, _, _ = ppo_agent.act_with_priority(state_t, deterministic=True)
+            else:
+                alphas, _, _, _ = ppo_agent.act(state_t, deterministic=True)
+                prio_mult = np.ones_like(alphas)
             alpha_hist[t] = alphas
-            weights = (r_bar_prev ** (-alphas)) * (ep.theta_k / cfg.theta_base)
+            weights = (r_bar_prev ** (-alphas)) * prio_mult * (th_v / cfg.theta_base)
             x_tk, _, R_mcs, R_v, bler = inner_layer_bitrate_aware(
                 cqi_obs_t,
                 weights,
                 ep.distances_2d[t],
-                ep.theta_k,
-                ep.beta_k,
+                th_v,
+                bt_v,
                 R_v_hist,
                 t,
                 bt_grid,
@@ -302,9 +323,15 @@ def evaluate_scheduler(
                 var_penalty=cfg.var_penalty,
                 distance_boost=cfg.distance_boost,
                 pred_cqi_mean=pred_in if (use_pred and cfg.predictor_in_weights) else None,
+                pred_cqi_std=pred_std_in if (use_pred and cfg.predictor_in_weights) else None,
+                pred_uncertainty_k=cfg.predictor_uncertainty_k,
+                pred_up_gain=cfg.predictor_up_gain,
+                pred_down_gain=cfg.predictor_down_gain,
+                content_marginal_c3=cfg.content_marginal_c3,
+                min_quality_threshold=cfg.min_quality_threshold,
                 cqi_true_t=cqi_true_use,
                 enable_repair=cfg.enable_repair,
-                seed_rr_frac=cfg.rr_seed_frac,
+                seed_rr_frac=cfg.rr_seed_frac, rb_cap_factor=cfg.rb_cap_factor, cqi_backoff=cfg.cqi_backoff,
                 obs_mean_cqi=obs_mean_raw,
                 prev_sum_k=win_prev_sum,
                 bler_steepness=cfg.bler_steepness,
@@ -351,7 +378,9 @@ def evaluate_scheduler(
             win_prev_sum = win_prev_sum - R_v_hist[t - (W - 1)]
         R_mcs_hist[t] = R_mcs
         bler_hist[t] = bler
-        Q_tk, Q_t, _ = compute_video_quality(R_v_hist, t, cfg.window_size_t0, ep.theta_k, ep.beta_k)
+        Q_tk, Q_t, _ = compute_video_quality(R_v_hist, t, cfg.window_size_t0, th_true, bt_true)
+        if rich is not None:
+            rich.update(R_mcs, R_v, x_tk, Q_tk)
         Q_t_hist[t] = Q_t
         Q_tk_hist[t] = Q_tk
         bw_uav_hist[t] = np.sum(x_tk, axis=1) * cfg.rb_bandwidth_mhz

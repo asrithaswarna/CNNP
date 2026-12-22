@@ -30,6 +30,52 @@ def assign_uav_video_classes(K: int, content_aware: bool = True) -> Tuple[np.nda
     return theta_k, beta_k, labels
 
 
+def _reference_profile() -> Tuple[float, float]:
+    """(theta, beta) the heterogeneity level scales around: the Medium class, else the mean of all classes."""
+    if "Medium (Traffic)" in VIDEO_COMPLEXITY_PROFILES:
+        return VIDEO_COMPLEXITY_PROFILES["Medium (Traffic)"]
+    vals = np.asarray(list(VIDEO_COMPLEXITY_PROFILES.values()), dtype=float)
+    return float(vals[:, 0].mean()), float(vals[:, 1].mean())
+
+
+def build_content_profiles(
+    K: int,
+    T: int,
+    hetero: float = 1.0,
+    dynamic: bool = False,
+    dwell_ttis: int = 150,
+    seed: int = 0,
+) -> Tuple[np.ndarray, np.ndarray, List[str]]:
+    """True per-UAV, per-TTI rate-quality parameters (theta, beta) with shape (T, K) each.
+
+    `hetero` scales how far each content class sits from the reference (Medium) class: 0 makes every UAV
+    identical, 1 is the shipped class table, 2 doubles the spread. With `dynamic`, each UAV re-draws its class at
+    random scene changes (geometric dwell, mean `dwell_ttis`). The RNG is separate from the channel RNG, so the
+    channel realisation for a given seed does not depend on these settings.
+    """
+    names = list(VIDEO_COMPLEXITY_PROFILES.keys())
+    cls_th = np.array([VIDEO_COMPLEXITY_PROFILES[n][0] for n in names], dtype=float)
+    cls_bt = np.array([VIDEO_COMPLEXITY_PROFILES[n][1] for n in names], dtype=float)
+    ref_th, ref_bt = _reference_profile()
+    cls_th = np.maximum(ref_th + hetero * (cls_th - ref_th), 0.2)
+    cls_bt = np.maximum(ref_bt + hetero * (cls_bt - ref_bt), 20.0)
+
+    cls_idx = np.empty((T, K), dtype=int)
+    start = np.arange(K) % len(names)
+    cls_idx[:] = start[None, :]
+    if dynamic and len(names) > 1:
+        rng = np.random.default_rng(seed + 7919)
+        p_switch = 1.0 / max(float(dwell_ttis), 1.0)
+        cur = start.copy()
+        for t in range(T):
+            switch = rng.random(K) < p_switch
+            if np.any(switch):
+                cur = np.where(switch, rng.integers(0, len(names), size=K), cur)
+            cls_idx[t] = cur
+    labels = [names[i] for i in cls_idx[0]]
+    return cls_th[cls_idx], cls_bt[cls_idx], labels
+
+
 def compute_video_quality(
     R_v_history: np.ndarray,
     t: int,

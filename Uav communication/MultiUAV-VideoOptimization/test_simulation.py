@@ -271,6 +271,7 @@ def test_c5_eesm_and_olla() -> None:
 
 
 def test_c1_c2_sac_td3_transformer_smoke() -> None:
+    from uav_opt.agents.ppo import state_feat_dim
     from uav_opt.agents import (
         AttentionActorCritic,
         ChannelPredictorTransformer,
@@ -287,8 +288,8 @@ def test_c1_c2_sac_td3_transformer_smoke() -> None:
 
     # Plain MLP and scalar-alpha variants
     import torch
-    x = torch.randn(2, 6, 10)
-    net_mlp = AttentionActorCritic(use_attention=False, scalar_alpha=True)
+    x = torch.randn(2, 6, state_feat_dim(cfg))
+    net_mlp = AttentionActorCritic(feat_dim=state_feat_dim(cfg), use_attention=False, scalar_alpha=True)
     mu, std, val = net_mlp(x)
     assert mu.shape == (2, 6)
     assert torch.allclose(mu[:, 0], mu[:, 1])  # Scalar alpha identical across UAVs
@@ -296,8 +297,8 @@ def test_c1_c2_sac_td3_transformer_smoke() -> None:
     sac_ag, sac_h = train_offpolicy_agent(cfg, algo="sac", predictor=pred, seed=42)
     td3_ag, td3_h = train_offpolicy_agent(cfg, algo="td3", predictor=pred, seed=42)
     assert len(sac_h) == 2 and len(td3_h) == 2
-    assert sac_ag.act(np.zeros((6, 10), dtype=np.float32), deterministic=True)[0].shape == (6,)
-    assert td3_ag.act(np.zeros((6, 10), dtype=np.float32), deterministic=True)[0].shape == (6,)
+    assert sac_ag.act(np.zeros((6, state_feat_dim(cfg)), dtype=np.float32), deterministic=True)[0].shape == (6,)
+    assert td3_ag.act(np.zeros((6, state_feat_dim(cfg)), dtype=np.float32), deterministic=True)[0].shape == (6,)
 
 
 def test_segment_switch_rate_counts_segment_changes() -> None:
@@ -469,3 +470,163 @@ def test_load_video_profiles_roundtrip_and_validation(tmp_path) -> None:
     finally:
         tables.VIDEO_COMPLEXITY_PROFILES.clear()
         tables.VIDEO_COMPLEXITY_PROFILES.update(saved)
+
+
+def test_rb_cap_keeps_ofdma_and_bounds_every_uav() -> None:
+    rng = np.random.default_rng(9)
+    K, N = 8, 24
+    bt = SimConfig().discrete_bitrates()
+    theta_k, beta_k = np.full(K, 0.976), np.full(K, 143.2)
+    dists = np.array([400.0, 800.0, 1200.0, 1600.0] * 2)
+    R_v_hist = np.zeros((4, K), dtype=float)
+    cqi = rng.integers(2, 15, size=(K, N))
+    w = np.array([8.0, 1, 1, 1, 1, 1, 1, 1])  # one UAV dominates the weighted argmax
+    x_free = inner_layer_bitrate_aware(cqi, w, dists, theta_k, beta_k, R_v_hist, 0, bt, enable_repair=False)[0]
+    x_cap = inner_layer_bitrate_aware(
+        cqi, w, dists, theta_k, beta_k, R_v_hist, 0, bt, enable_repair=False, rb_cap_factor=1.0
+    )[0]
+    assert np.all(x_cap.sum(axis=0) == 1)  # OFDMA: every RB has exactly one owner
+    assert x_cap.sum(axis=1).max() <= int(np.ceil(N / K))
+    assert x_free.sum(axis=1).max() > x_cap.sum(axis=1).max()
+    x_rep = inner_layer_bitrate_aware(
+        cqi, w, dists, theta_k, beta_k, R_v_hist, 0, bt, enable_repair=True, rb_cap_factor=1.0
+    )[0]
+    assert np.all(x_rep.sum(axis=0) == 1)
+    x_off = inner_layer_bitrate_aware(
+        cqi, w, dists, theta_k, beta_k, R_v_hist, 0, bt, enable_repair=False, rb_cap_factor=0.0
+    )[0]
+    assert np.array_equal(x_off, x_free)  # factor 0 reproduces the old behaviour exactly
+
+
+def test_content_profiles_hetero_dynamic_and_channel_independence() -> None:
+    from uav_opt.video import build_content_profiles
+
+    th0, bt0, _ = build_content_profiles(9, 40, hetero=0.0)
+    assert np.allclose(th0, th0[0, 0]) and np.allclose(bt0, bt0[0, 0])  # hetero 0: every UAV identical
+    th1, _, _ = build_content_profiles(9, 40, hetero=1.0)
+    th2, _, _ = build_content_profiles(9, 40, hetero=2.0)
+    assert th2[0].std() > th1[0].std() > 0.0
+    a, _, _ = build_content_profiles(9, 400, hetero=1.0, dynamic=True, dwell_ttis=20, seed=3)
+    b, _, _ = build_content_profiles(9, 400, hetero=1.0, dynamic=True, dwell_ttis=20, seed=3)
+    assert np.array_equal(a, b) and not np.allclose(a[0], a[-1])  # reproducible, and scenes do change
+    cfg_a = SimConfig(num_uavs=6, total_rbs=12, eval_steps=30, content_hetero=0.0)
+    cfg_b = SimConfig(num_uavs=6, total_rbs=12, eval_steps=30, content_hetero=2.0, content_dynamic=True)
+    e1 = LAWNChannelSimulator(cfg_a).generate(K=6, N=12, T=30, seed=5)
+    e2 = LAWNChannelSimulator(cfg_b).generate(K=6, N=12, T=30, seed=5)
+    assert np.array_equal(e1.cqi_obs, e2.cqi_obs) and np.array_equal(e1.cqi_true, e2.cqi_true)
+
+
+def test_visible_profiles_separate_from_true_profiles() -> None:
+    cfg = SimConfig(num_uavs=6, total_rbs=12, eval_steps=40, content_hetero=1.5, content_dynamic=True, content_dwell_ttis=10)
+    ep = LAWNChannelSimulator(cfg).generate(K=6, N=12, T=40, seed=8)
+    th_true, bt_true = ep.true_profiles()
+    th_u, bt_u = ep.visible_profiles(20, content_aware=False)
+    assert np.allclose(th_u, 0.976) and np.allclose(bt_u, 143.2)  # unaware: generic profile
+    th_a, _ = ep.visible_profiles(20, content_aware=True)
+    assert np.array_equal(th_a, th_true[20])
+    th_d, _ = ep.visible_profiles(20, content_aware=True, delay=7)
+    assert np.array_equal(th_d, th_true[13])  # delayed report: the profile as of t - delay
+    # The scored quality is the same world for aware and unaware schedulers: only visibility differs.
+    for aware in (True, False):
+        ep_x = LAWNChannelSimulator(cfg).generate(K=6, N=12, T=40, seed=8)
+        assert np.array_equal(ep_x.true_profiles()[0], th_true)
+        r = evaluate_scheduler(ep_x, "PF + C3 Repair", replace_cfg(cfg, content_aware=aware))
+        assert r["Q_tk"].shape == (40, 6)
+
+
+def test_rich_state_shapes_and_decision_time_only() -> None:
+    from uav_opt.agents.ppo import RICH_EXTRA_DIM, STATE_FEAT_DIM, RichStateTracker, state_feat_dim
+
+    cfg = SimConfig(num_uavs=6, total_rbs=12, eval_steps=30, ppo_rich_state=True)
+    assert state_feat_dim(cfg) == STATE_FEAT_DIM + RICH_EXTRA_DIM
+    assert state_feat_dim(SimConfig(ppo_rich_state=False)) == STATE_FEAT_DIM
+    bt = cfg.discrete_bitrates()
+    tr = RichStateTracker(cfg, 6, 12, bt)
+    f0 = tr.features(np.full(6, 0.976), np.full(6, 0.5))
+    assert f0.shape == (6, RICH_EXTRA_DIM)
+    x = np.zeros((6, 12), dtype=int)
+    x[np.arange(12) % 6, np.arange(12)] = 1
+    tr.update(np.full(6, 1.0), np.array([1.0, 0.0, 1.0, 1.0, 1.0, 1.0]), x, np.array([1.0, 0.1, 1.0, 1.0, 1.0, 1.0]))
+    f1 = tr.features(np.full(6, 0.976), np.full(6, 0.5))
+    assert f1[1, 2] > f1[0, 2]  # the UAV in outage last TTI shows higher recent-outage
+    assert f1[1, 5] > 0.0  # and a quality shortfall
+    ep = LAWNChannelSimulator(cfg).generate(K=6, N=12, T=30, seed=2)
+    agent = AttentionPPOAgent(cfg)
+    s = AttentionPPOAgent.build_uav_state(ep, 3, np.full(6, 8.0), np.full(6, 0.5), np.full(6, 0.1), 12, extra=f1)
+    assert s.shape == (6, STATE_FEAT_DIM + RICH_EXTRA_DIM)
+    a, _, _, _ = agent.act(s, deterministic=True)
+    assert a.shape == (6,)
+
+
+def test_ppo_credit_modes_conserve_fleet_sum() -> None:
+    from uav_opt.agents.ppo import shaped_reward
+
+    K = 5
+    Q = np.array([1.0, 2.0, 1.5, 0.8, 1.2])
+    Qr = np.array([1.1, 1.0, 1.5, 1.0, 1.0])
+    Rv = np.array([1.0, 1.0, 0.0, 1.0, 1.0])
+    out = {}
+    for mode in ("fleet", "own", "mixed"):
+        cfg = SimConfig(ppo_credit=mode)
+        out[mode] = shaped_reward(cfg, Q, Qr, Rv, Rv, 0.0, 0.0)[0]
+    assert np.allclose(out["fleet"], out["fleet"][0])  # shared credit
+    assert not np.allclose(out["own"], out["own"][0])  # per-UAV credit separates UAVs
+    assert np.isclose(out["own"].sum(), out["fleet"].sum()) and np.isclose(out["mixed"].sum(), out["fleet"].sum())
+
+
+def test_predictor_diverse_training_and_condition_eval() -> None:
+    from uav_opt.agents.predictor import _train_episode_cfgs, evaluate_predictor_conditions
+
+    cfg = SimConfig(num_uavs=6, total_rbs=12, lstm_epochs=2, predictor_train_diverse=True, predictor_train_episodes=3)
+    cfgs = _train_episode_cfgs(cfg, 3, seed=1)
+    assert len(cfgs) == 3 and any(c.cqi_delay_ttis != cfg.cqi_delay_ttis or c.uav_speed_mps != cfg.uav_speed_mps for c in cfgs)
+    assert _train_episode_cfgs(replace_cfg(cfg, predictor_train_diverse=False), 3, 1) == [replace_cfg(cfg, predictor_train_diverse=False)] * 3
+    model, stats = train_cqi_predictor(cfg, seed=4)
+    rows = evaluate_predictor_conditions(model, cfg, [{}, {"cqi_delay_ttis": 3}], (1, 2), T=60)
+    assert {r["predictor"] for r in rows} == {"model", "persistence", "moving_average"}
+    assert all(f"mae_h{h}" in rows[0] for h in range(cfg.predictor_horizon))
+
+
+def test_forecast_uses_only_past_reports() -> None:
+    from uav_opt.agents.predictor import predict_cqi_horizon
+
+    cfg = SimConfig(num_uavs=6, total_rbs=12, eval_steps=40)
+    model = ChannelPredictorLSTM(input_dim=5, hidden_dim=8, horizon=3)
+    ep = LAWNChannelSimulator(cfg).generate(K=6, N=12, T=40, seed=6)
+    f1 = predict_cqi_horizon(model, ep, cfg.lstm_history)
+    ep.cqi_obs[25:] = 1  # corrupt every report from TTI 25 onwards
+    f2 = predict_cqi_horizon(model, ep, cfg.lstm_history)
+    assert np.allclose(f1[:25], f2[:25])  # forecasts before TTI 25 cannot depend on later reports
+
+
+def test_c1_priority_gain_and_c2_uncertainty_heads() -> None:
+    from uav_opt.agents.predictor import effective_cqi_forecast, predict_cqi_with_uncertainty
+
+    cfg = SimConfig(
+        num_uavs=6, total_rbs=12, eval_steps=30, lstm_epochs=2,
+        ppo_episodes=2, ppo_episode_steps=12, ppo_priority_gain=0.5,
+    )
+    model, _ = train_cqi_predictor(cfg, seed=3)
+    ep = LAWNChannelSimulator(cfg).generate(K=6, N=12, T=30, seed=3)
+    ph, pu = predict_cqi_with_uncertainty(model, ep, cfg.lstm_history)
+    assert ph.shape == (30, 6, cfg.predictor_horizon)
+    assert pu.shape == (30, 6, cfg.predictor_horizon)
+    assert np.all(pu > 0.0)
+    pm, ps = effective_cqi_forecast(ph, pu, cfg.predictor_multistep_blend)
+    assert pm.shape == (30, 6) and ps.shape == (30, 6)
+
+    agent = AttentionPPOAgent(cfg, seed=3)
+    s = AttentionPPOAgent.build_uav_state(
+        ep, 5, pm[5], np.full(6, 0.5), np.full(6, 1.0 / 6.0), 12,
+        extra=np.zeros((6, 6), dtype=np.float32),
+    )
+    alphas, prio, raw, lp, val = agent.act_with_priority(s, deterministic=False)
+    assert alphas.shape == (6,) and prio.shape == (6,) and raw.shape == (6, 2)
+    assert np.all(prio >= np.exp(-0.5) - 1e-6) and np.all(prio <= np.exp(0.5) + 1e-6)
+
+
+def replace_cfg(cfg: SimConfig, **kw) -> SimConfig:
+    from dataclasses import replace
+
+    return replace(cfg, **kw)
+

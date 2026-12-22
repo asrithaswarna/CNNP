@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import numpy as np
 
 from uav_opt.config import SimConfig
 from uav_opt.tables import CQI_SINR_THRESHOLDS, DISTANCES_M
-from uav_opt.video import assign_uav_video_classes
+from uav_opt.video import assign_uav_video_classes, build_content_profiles
 
 
 @dataclass
@@ -25,10 +25,40 @@ class ChannelEpisode:
     positions: np.ndarray       # (T, K, 3) 3D UAV coordinates (x, y, z) in meters
     distances_2d: np.ndarray    # (T, K) horizontal distance to BS (m)
     elev_rad: np.ndarray        # (T, K) elevation angle to BS (radians)
-    theta_k: np.ndarray         # (K,) per-UAV video quality scale parameter
-    beta_k: np.ndarray          # (K,) per-UAV video quality inside-log multiplier
-    video_classes: List[str]    # (K,) complexity class name per UAV
+    theta_k: np.ndarray         # (K,) per-UAV video quality scale parameter (TRUE value at t = 0)
+    beta_k: np.ndarray          # (K,) per-UAV video quality inside-log multiplier (TRUE value at t = 0)
+    video_classes: List[str]    # (K,) complexity class name per UAV (at t = 0)
     cqi_delay: int              # Applied CQI reporting delay (TTIs)
+    theta_tk: Optional[np.ndarray] = None   # (T, K) TRUE per-TTI theta (time-varying content); None = static theta_k
+    beta_tk: Optional[np.ndarray] = None    # (T, K) TRUE per-TTI beta; None = static beta_k
+
+    def true_profiles(self) -> Tuple[np.ndarray, np.ndarray]:
+        """TRUE (theta, beta) of the underlying quality model as (T, K) arrays. Quality metrics always use these."""
+        T = self.cqi_obs.shape[0]
+        th = self.theta_tk if self.theta_tk is not None else np.broadcast_to(self.theta_k[None, :], (T, len(self.theta_k)))
+        bt = self.beta_tk if self.beta_tk is not None else np.broadcast_to(self.beta_k[None, :], (T, len(self.beta_k)))
+        return th, bt
+
+    def true_at(self, t: int) -> Tuple[np.ndarray, np.ndarray]:
+        """TRUE (theta, beta) at TTI t. The quality of every window ending at t is scored with this row."""
+        if self.theta_tk is None or self.beta_tk is None:
+            return self.theta_k, self.beta_k
+        return self.theta_tk[t], self.beta_tk[t]
+
+    def visible_profiles(
+        self, t: int, content_aware: bool, theta_base: float = 0.976, beta_base: float = 143.2, delay: int = 0
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """(theta, beta) vectors the SCHEDULER may use at TTI t (C4).
+
+        Content-aware: the true class profile as of t - delay (the encoder reports its scene class, possibly late).
+        Content-unaware: the generic base-paper (theta, beta) for every UAV. Quality is always scored with the true profile.
+        """
+        K = len(self.theta_k)
+        if not content_aware:
+            return np.full(K, theta_base, dtype=float), np.full(K, beta_base, dtype=float)
+        th, bt = self.true_profiles()
+        ts = max(0, t - int(delay))
+        return th[ts], bt[ts]
 
 
 class LAWNChannelSimulator:
@@ -47,13 +77,18 @@ class LAWNChannelSimulator:
         cqi_est_error_std: Optional[float] = None,
         content_aware: Optional[bool] = None,
     ) -> ChannelEpisode:
-        """Simulate T TTIs of 3D UAV mobility, LoS/NLoS fading, and delayed CQI reporting."""
+        """Simulate T TTIs of 3D UAV mobility, LoS/NLoS fading, and delayed CQI reporting.
+
+        The episode stores the TRUE video-quality profiles (`cfg.content_hetero`, `cfg.content_dynamic`). Whether the
+        scheduler may use them is decided by `cfg.content_aware` inside `evaluate_scheduler` and the learners.
+        `content_aware=False` here is the legacy switch for a homogeneous world (all UAVs Medium), kept for old callers.
+        """
         K = self.cfg.num_uavs if K is None else K
         N = self.cfg.total_rbs if N is None else N
         T = self.cfg.eval_steps if T is None else T
         delay = self.cfg.cqi_delay_ttis if cqi_delay_ttis is None else cqi_delay_ttis
         est_std = self.cfg.cqi_est_error_std if cqi_est_error_std is None else cqi_est_error_std
-        use_c4 = self.cfg.content_aware if content_aware is None else content_aware
+        homogeneous_world = content_aware is False
 
         rng = np.random.default_rng(seed)
 
@@ -196,7 +231,12 @@ class LAWNChannelSimulator:
                 noise = 0
             cqi_obs[t] = np.clip(cqi_true[src_t] + noise, 1, 15)
 
-        theta_k, beta_k, video_classes = assign_uav_video_classes(K, content_aware=use_c4)
+        hetero = 0.0 if homogeneous_world else float(self.cfg.content_hetero)
+        theta_tk, beta_tk, video_classes = build_content_profiles(
+            K, T, hetero=hetero, dynamic=bool(self.cfg.content_dynamic and not homogeneous_world),
+            dwell_ttis=self.cfg.content_dwell_ttis, seed=seed,
+        )
+        theta_k, beta_k = theta_tk[0].copy(), beta_tk[0].copy()
         return ChannelEpisode(
             cqi_true=cqi_true,
             cqi_obs=cqi_obs,
@@ -210,4 +250,6 @@ class LAWNChannelSimulator:
             beta_k=beta_k,
             video_classes=video_classes,
             cqi_delay=delay,
+            theta_tk=theta_tk,
+            beta_tk=beta_tk,
         )

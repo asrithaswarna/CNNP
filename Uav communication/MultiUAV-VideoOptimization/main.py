@@ -52,6 +52,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cqi-delay", type=int, default=2, help="CQI feedback reporting delay in TTIs (a2g).")
     parser.add_argument("--rr-seed-frac", type=float, default=0.0, help="Share of RBs seeded to the rotating Round-Robin owner before C3 repair in the learned/DQN+C3 policies (0 = off).")
     parser.add_argument("--video-profiles", type=str, default="", help="JSON from fit_video_quality --json with measured per-class (theta, beta); replaces the synthetic defaults.")
+    parser.add_argument("--rb-cap-factor", type=float, default=1.5, help="C3 per-UAV RB cap = ceil(factor*N/K) in the inner layer (0 = off; applied to every C3 policy alike).")
+    parser.add_argument("--content-hetero", type=float, default=1.0, help="C4 TRUE content heterogeneity (0 = all Medium, 1 = shipped table, 2 = doubled spread).")
+    parser.add_argument("--content-dynamic", action="store_true", help="C4 TRUE scene changes over time (each UAV re-draws its content class).")
+    parser.add_argument("--content-report-delay", type=int, default=0, help="C4 delay (TTIs) of the content profile as seen by the scheduler.")
+    parser.add_argument("--ppo-rich-state", action="store_true", default=True, help="C1 extra per-UAV state features (gap to next level, RBs needed, outage, waste, marginal gain, shortfall).")
+    parser.add_argument("--no-ppo-rich-state", dest="ppo_rich_state", action="store_false", help="Disable C1 extra per-UAV state features.")
+    parser.add_argument("--ppo-priority-gain", type=float, default=0.5, help="C1 bounded per-UAV priority adjustment gain (0 = alpha-only).")
+    parser.add_argument("--ppo-credit", choices=("fleet", "own", "mixed"), default="fleet", help="C1 reward credit assignment across UAVs.")
     # Extension C1-C5 ablation switches
     parser.add_argument("--rl-algo", choices=("ppo", "sac", "td3", "ddpg"), default="ppo", help="C1 continuous-alpha RL algorithm.")
     parser.add_argument("--no-attention", action="store_true", help="C1 ablation: disable self-attention (plain MLP).")
@@ -158,6 +166,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         content_aware=False if (args.scenario == "paper" or args.no_content_aware) else True,
         rl_algo=args.rl_algo,
         rr_seed_frac=args.rr_seed_frac,
+        rb_cap_factor=args.rb_cap_factor,
+        content_hetero=args.content_hetero,
+        content_dynamic=args.content_dynamic,
+        content_report_delay_ttis=args.content_report_delay,
+        ppo_rich_state=args.ppo_rich_state,
+        ppo_priority_gain=args.ppo_priority_gain,
+        ppo_credit=args.ppo_credit,
         use_attention=not args.no_attention,
         ppo_scalar_alpha=args.scalar_alpha,
         predictor_type=args.predictor_type,

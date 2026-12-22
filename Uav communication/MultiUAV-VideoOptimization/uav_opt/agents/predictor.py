@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import time
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -25,16 +25,30 @@ class ChannelPredictorLSTM(nn.Module):
             nn.ReLU(),
             nn.Linear(16, self.horizon),
         )
+        self.unc_head = nn.Sequential(
+            nn.Linear(hidden_dim, 16),
+            nn.ReLU(),
+            nn.Linear(16, self.horizon),
+        )
         # Zero-init final linear layer so every horizon step starts at persistence
         nn.init.zeros_(self.head[-1].weight)
         nn.init.zeros_(self.head[-1].bias)
+        nn.init.zeros_(self.unc_head[-1].weight)
+        nn.init.constant_(self.unc_head[-1].bias, -2.5)
 
-    def forward(self, seq: torch.Tensor) -> torch.Tensor:
-        # seq shape: (Batch, H, input_dim) -> (Batch, P) normalized CQI forecasts
+    def forward_with_uncertainty(self, seq: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        # seq shape: (Batch, H, input_dim) -> ((Batch, P) mean CQI, (Batch, P) std) in normalized [0,1] units
         last_obs = seq[:, -1, 0].unsqueeze(-1)
         out, _ = self.lstm(seq)
-        delta = 0.25 * torch.tanh(self.head(out[:, -1, :]))
-        return torch.clamp(last_obs + delta, 1.0 / 15.0, 1.0)
+        feat = out[:, -1, :]
+        delta = 0.25 * torch.tanh(self.head(feat))
+        mean = torch.clamp(last_obs + delta, 1.0 / 15.0, 1.0)
+        std = torch.nn.functional.softplus(self.unc_head(feat)) + 1e-3
+        return mean, std
+
+    def forward(self, seq: torch.Tensor) -> torch.Tensor:
+        mean, _ = self.forward_with_uncertainty(seq)
+        return mean
 
 
 class ChannelPredictorTransformer(nn.Module):
@@ -54,14 +68,28 @@ class ChannelPredictorTransformer(nn.Module):
             nn.ReLU(),
             nn.Linear(hidden_dim, self.horizon),
         )
+        self.unc_head = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, self.horizon),
+        )
+        nn.init.zeros_(self.unc_head[-1].weight)
+        nn.init.constant_(self.unc_head[-1].bias, -2.5)
 
-    def forward(self, x_seq: torch.Tensor) -> torch.Tensor:
+    def forward_with_uncertainty(self, x_seq: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         last_obs = x_seq[:, -1, 0].unsqueeze(-1)
         T_len = x_seq.size(1)
         h = self.proj(x_seq) + self.pos_emb[:, :T_len, :]
         h = self.encoder(h)
-        delta = 0.25 * torch.tanh(self.head(h[:, -1, :]))
-        return torch.clamp(last_obs + delta, 1.0 / 15.0, 1.0)
+        feat = h[:, -1, :]
+        delta = 0.25 * torch.tanh(self.head(feat))
+        mean = torch.clamp(last_obs + delta, 1.0 / 15.0, 1.0)
+        std = torch.nn.functional.softplus(self.unc_head(feat)) + 1e-3
+        return mean, std
+
+    def forward(self, x_seq: torch.Tensor) -> torch.Tensor:
+        mean, _ = self.forward_with_uncertainty(x_seq)
+        return mean
 
 
 def _build_predictor_sequences(
@@ -99,19 +127,49 @@ def _build_predictor_sequences(
     return X, y
 
 
+# Operating conditions the diversified C2 training draws from (speed m/s, altitude m, CQI delay TTIs, CQI noise std)
+PRED_TRAIN_SPEEDS = (6.0, 12.0, 20.0)
+PRED_TRAIN_ALTS = (80.0, 100.0, 150.0)
+PRED_TRAIN_DELAYS = (1, 2, 3)
+PRED_TRAIN_NOISES = (0.3, 0.45, 0.7)
+
+
+def _train_episode_cfgs(cfg: SimConfig, n_eps: int, seed: int) -> List[SimConfig]:
+    """Per-episode configs: the fixed default, or (cfg.predictor_train_diverse) random operating conditions."""
+    if not cfg.predictor_train_diverse:
+        return [cfg] * n_eps
+    from dataclasses import replace
+
+    rng = np.random.default_rng(seed + 31337)
+    return [
+        replace(
+            cfg,
+            uav_speed_mps=float(rng.choice(PRED_TRAIN_SPEEDS)),
+            altitude_mean_m=float(rng.choice(PRED_TRAIN_ALTS)),
+            cqi_delay_ttis=int(rng.choice(PRED_TRAIN_DELAYS)),
+            cqi_est_error_std=float(rng.choice(PRED_TRAIN_NOISES)),
+        )
+        for _ in range(n_eps)
+    ]
+
+
 def train_cqi_predictor(
     cfg: SimConfig,
     seed: int = 42,
 ) -> Tuple[nn.Module, Dict[str, Any]]:
-    """Train and evaluate the C2 LSTM predictor against Persistence & Moving Average."""
+    """Train and evaluate the C2 LSTM predictor against Persistence & Moving Average.
+
+    `cfg.predictor_train_diverse` trains across speeds, altitudes, CQI delays and noise levels instead of the single
+    default condition. The reported validation stats always use the default condition (a held-out channel seed).
+    """
     torch.set_num_threads(1)
     set_global_seed(seed)
     sim = LAWNChannelSimulator(cfg)
 
-    n_train_eps = 1 if cfg.lstm_epochs <= 4 else 4
+    n_train_eps = cfg.predictor_train_episodes if cfg.predictor_train_episodes > 0 else (1 if cfg.lstm_epochs <= 4 else 4)
     xs_tr, ys_tr = [], []
-    for e_i in range(n_train_eps):
-        tr_ep = sim.generate(K=cfg.num_uavs, N=cfg.total_rbs, T=180, seed=seed + 10 + e_i)
+    for e_i, cfg_e in enumerate(_train_episode_cfgs(cfg, n_train_eps, seed)):
+        tr_ep = LAWNChannelSimulator(cfg_e).generate(K=cfg.num_uavs, N=cfg.total_rbs, T=180, seed=seed + 10 + e_i)
         x_e, y_e = _build_predictor_sequences(tr_ep, cfg.lstm_history, cfg.predictor_horizon)
         xs_tr.append(x_e)
         ys_tr.append(y_e)
@@ -143,8 +201,15 @@ def train_cqi_predictor(
         model.train()
         for i in range(0, n_samples, batch_sz):
             idx = perm[i : i + batch_sz]
-            pred = model(X_tr_t[idx])
-            loss = loss_fn(pred, y_tr_t[idx])
+            if hasattr(model, "forward_with_uncertainty"):
+                pred, pred_std = model.forward_with_uncertainty(X_tr_t[idx])
+                mse = loss_fn(pred, y_tr_t[idx])
+                var = pred_std.pow(2).clamp(min=1e-6)
+                nll = 0.5 * torch.mean((pred.detach() - y_tr_t[idx]).pow(2) / var + torch.log(var))
+                loss = mse + 0.05 * nll
+            else:
+                pred = model(X_tr_t[idx])
+                loss = loss_fn(pred, y_tr_t[idx])
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
@@ -195,15 +260,15 @@ def train_cqi_predictor(
     return model, stats
 
 
-def predict_cqi_horizon(
+def predict_cqi_with_uncertainty(
     model: nn.Module,
     ep: ChannelEpisode,
     history_len: int,
-) -> np.ndarray:
-    """Return per-TTI, per-UAV forecasts with shape (T, K, P).
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Return per-TTI, per-UAV forecasts and predicted stds, both with shape (T, K, P) in CQI units.
 
-    Before enough report history is available, each forecast step falls back to
-    the latest reported CQI. At later TTIs all P model outputs are retained.
+    Before enough report history is available, forecasts fall back to the latest reported CQI with
+    high uncertainty (1.5 CQI units) so downstream scheduling remains conservative.
     """
     T, K, _ = ep.cqi_obs.shape
     horizon = max(1, int(getattr(model, "horizon", 1)))
@@ -214,8 +279,9 @@ def predict_cqi_horizon(
 
     observed = np.mean(ep.cqi_obs, axis=2).astype(float)
     forecasts = np.repeat(observed[:, :, None], horizon, axis=2)
+    uncertainties = np.full((T, K, horizon), 1.5, dtype=float)
     if T <= history_len:
-        return forecasts
+        return forecasts, uncertainties
 
     seqs: List[np.ndarray] = []
     for t in range(history_len, T):
@@ -235,9 +301,42 @@ def predict_cqi_horizon(
     X_all = torch.from_numpy(np.concatenate(seqs, axis=0).astype(np.float32))
     model.eval()
     with torch.no_grad():
-        preds = model(X_all).numpy().reshape(T - history_len, K, horizon) * 15.0
+        if hasattr(model, "forward_with_uncertainty"):
+            p_t, s_t = model.forward_with_uncertainty(X_all)
+            preds = p_t.numpy().reshape(T - history_len, K, horizon) * 15.0
+            stds = s_t.numpy().reshape(T - history_len, K, horizon) * 15.0
+            uncertainties[history_len:] = np.clip(stds, 0.05, 5.0)
+        else:
+            preds = model(X_all).numpy().reshape(T - history_len, K, horizon) * 15.0
+            uncertainties[history_len:] = 0.5
     forecasts[history_len:] = np.clip(preds, 1.0, 15.0)
+    return forecasts, uncertainties
+
+
+def predict_cqi_horizon(
+    model: nn.Module,
+    ep: ChannelEpisode,
+    history_len: int,
+) -> np.ndarray:
+    """Return per-TTI, per-UAV forecasts with shape (T, K, P)."""
+    forecasts, _ = predict_cqi_with_uncertainty(model, ep, history_len)
     return forecasts
+
+
+def effective_cqi_forecast(
+    forecasts: np.ndarray,
+    uncertainties: Optional[np.ndarray] = None,
+    multistep_blend: float = 0.25,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Combine h=0 and h=1..P-1 forecasts into a (T, K) planning CQI and (T, K) uncertainty."""
+    h0 = forecasts[:, :, 0]
+    if forecasts.shape[2] > 1 and multistep_blend > 0.0:
+        future_mean = np.mean(forecasts[:, :, 1:], axis=2)
+        blended = (1.0 - multistep_blend) * h0 + multistep_blend * future_mean
+    else:
+        blended = h0
+    std0 = uncertainties[:, :, 0] if uncertainties is not None else np.zeros_like(h0)
+    return blended, std0
 
 
 def predict_cqi_sequence(
@@ -247,6 +346,47 @@ def predict_cqi_sequence(
 ) -> np.ndarray:
     """Return the current-TTI prediction for each UAV (legacy 2-D interface)."""
     return predict_cqi_horizon(model, ep, history_len)[:, :, 0]
+
+def evaluate_predictor_conditions(
+    model: nn.Module,
+    cfg: SimConfig,
+    conditions: List[Dict[str, Any]],
+    seeds: Tuple[int, ...],
+    T: int = 200,
+) -> List[Dict[str, Any]]:
+    """Per-horizon mean-CQI MAE of the model, persistence and moving average under each operating condition.
+
+    `conditions` are dicts of SimConfig overrides (uav_speed_mps, altitude_mean_m, cqi_delay_ttis, cqi_est_error_std).
+    Every forecast uses only the reports received up to the forecast TTI (see `_build_predictor_sequences`).
+    """
+    from dataclasses import replace
+
+    horizon = max(1, int(getattr(model, "horizon", 1)))
+    rows: List[Dict[str, Any]] = []
+    model.eval()
+    for cond in conditions:
+        cfg_c = replace(cfg, **cond)
+        sim = LAWNChannelSimulator(cfg_c)
+        err = {"model": [], "persistence": [], "moving_average": []}
+        for s in seeds:
+            ep = sim.generate(K=cfg.num_uavs, N=cfg.total_rbs, T=T, seed=s)
+            X, y = _build_predictor_sequences(ep, cfg.lstm_history, horizon)
+            with torch.no_grad():
+                pred = model(torch.from_numpy(X)).numpy() * 15.0
+            true = y * 15.0
+            last = np.broadcast_to(X[:, -1, 0:1] * 15.0, true.shape)
+            ma = np.broadcast_to(np.mean(X[:, :, 0], axis=1, keepdims=True) * 15.0, true.shape)
+            err["model"].append(np.abs(pred - true).mean(axis=0))
+            err["persistence"].append(np.abs(last - true).mean(axis=0))
+            err["moving_average"].append(np.abs(ma - true).mean(axis=0))
+        for name, e in err.items():
+            per_h = np.mean(e, axis=0)
+            row = {**cond, "predictor": name, "mae_mean": float(np.mean(per_h))}
+            row.update({f"mae_h{h}": float(per_h[h]) for h in range(horizon)})
+            rows.append(row)
+    return rows
+
+
 
 
 # ==============================================================================

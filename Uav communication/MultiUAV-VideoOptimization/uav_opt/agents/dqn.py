@@ -191,6 +191,11 @@ def train_base_dqn(
                 r_bar_prev = np.maximum(win_sum / cnt, rbar_floor)
                 r_bar_ref = np.maximum(win_sum_ref / cnt, rbar_floor)
 
+            # C4: decisions use the scheduler-visible profile; quality is scored with the TRUE profile
+            th_v, bt_v = ep.visible_profiles(
+                t, cfg.content_aware, cfg.theta_base, cfg.beta_base, cfg.content_report_delay_ttis
+            )
+            th_true, bt_true = ep.true_at(t)
             r_obs = r_cqi_obs_all[t]
             r_true = r_cqi_true_all[t] if r_cqi_true_all is not None else None
 
@@ -198,11 +203,13 @@ def train_base_dqn(
             if use_c3:
                 prev_sum = R_v_hist[max(0, t - W + 1) : t].sum(axis=0)
                 _, _, R_mcs, R_v, _ = inner_layer_bitrate_aware(
-                    ep.cqi_obs[t], r_bar_prev ** (-alpha_t), ep.distances_2d[t], ep.theta_k, ep.beta_k,
+                    ep.cqi_obs[t], (r_bar_prev ** (-alpha_t)) * ((th_v / cfg.theta_base) ** cfg.content_weight_power),
+                    ep.distances_2d[t], th_v, bt_v,
                     R_v_hist, t, bitrates, rb_bandwidth_mhz=rb_bw, window_size=W,
                     var_penalty=cfg.var_penalty, distance_boost=cfg.distance_boost,
                     cqi_true_t=ep.cqi_true[t] if r_true is not None else None,
                     enable_repair=True, prev_sum_k=prev_sum, bler_steepness=bler_slope,
+                    seed_rr_frac=cfg.rr_seed_frac, rb_cap_factor=cfg.rb_cap_factor, cqi_backoff=cfg.cqi_backoff,
                     rbg_size=cfg.rbg_size,
                 )
             else:
@@ -215,17 +222,19 @@ def train_base_dqn(
             R_v_hist[t] = R_v
             win_sum = win_sum + R_v - (R_v_hist[t - W] if t >= W else 0.0)
             cnt_curr = min(t + 1, W)
-            Q_curr = _fast_quality_sum(win_sum / cnt_curr, ep.theta_k, ep.beta_k)
+            Q_curr = _fast_quality_sum(win_sum / cnt_curr, th_true, bt_true)
 
             # Static alpha_0 = 1.0 (PF) reference Q_t^o (Base Paper Eq. 24)
             if use_c3:
                 prev_sum_ref = R_v_ref_hist[max(0, t - W + 1) : t].sum(axis=0)
                 _, _, _, R_v_ref, _ = inner_layer_bitrate_aware(
-                    ep.cqi_obs[t], r_bar_ref ** (-1.0), ep.distances_2d[t], ep.theta_k, ep.beta_k,
+                    ep.cqi_obs[t], (r_bar_ref ** (-1.0)) * ((th_v / cfg.theta_base) ** cfg.content_weight_power),
+                    ep.distances_2d[t], th_v, bt_v,
                     R_v_ref_hist, t, bitrates, rb_bandwidth_mhz=rb_bw, window_size=W,
                     var_penalty=cfg.var_penalty, distance_boost=cfg.distance_boost,
                     cqi_true_t=ep.cqi_true[t] if r_true is not None else None,
                     enable_repair=True, prev_sum_k=prev_sum_ref, bler_steepness=bler_slope,
+                    seed_rr_frac=cfg.rr_seed_frac, rb_cap_factor=cfg.rb_cap_factor, cqi_backoff=cfg.cqi_backoff,
                     rbg_size=cfg.rbg_size,
                 )
             else:
@@ -237,7 +246,7 @@ def train_base_dqn(
                 )
             R_v_ref_hist[t] = R_v_ref
             win_sum_ref = win_sum_ref + R_v_ref - (R_v_ref_hist[t - W] if t >= W else 0.0)
-            Q_ref = _fast_quality_sum(win_sum_ref / cnt_curr, ep.theta_k, ep.beta_k)
+            Q_ref = _fast_quality_sum(win_sum_ref / cnt_curr, th_true, bt_true)
 
             reward = float(Q_curr - Q_ref)
             ep_reward += reward

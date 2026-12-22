@@ -535,7 +535,8 @@ def run_phase4_evaluation(
         ]
         for label, m_call, cfg_v, kw in ab_variants:
             for s_eval in seeds:
-                ep_a = sim.generate(K=cfg.num_uavs, N=cfg.total_rbs, T=T_eval, seed=s_eval, content_aware=cfg_v.content_aware)
+                # Same TRUE content world for every variant; `cfg_v.content_aware` only changes scheduler visibility.
+                ep_a = sim.generate(K=cfg.num_uavs, N=cfg.total_rbs, T=T_eval, seed=s_eval)
                 res_a = evaluate_scheduler(ep_a, m_call, cfg_v, **kw)
                 ab_rows.append(_extract_row(res_a, w, {
                     "variant": label, "seed": s_eval, "training_seed": bank["training_seed"]

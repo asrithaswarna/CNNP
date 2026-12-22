@@ -10,7 +10,7 @@ import pandas as pd
 import torch
 from torch import nn
 
-from uav_opt.agents.predictor import predict_cqi_sequence
+from uav_opt.agents.predictor import effective_cqi_forecast, predict_cqi_sequence, predict_cqi_with_uncertainty
 from uav_opt.channel_a2g import ChannelEpisode, LAWNChannelSimulator
 from uav_opt.config import SimConfig, set_global_seed
 from uav_opt.inner_c3 import inner_layer_bitrate_aware
@@ -22,10 +22,68 @@ from uav_opt.video import compute_video_quality
 # Per-UAV state layout: CQI, trend, predicted CQI, R_bar, RB share,
 # distance, elevation, theta, beta, total RBs. Shared by PPO, SAC, TD3, and DDPG.
 STATE_FEAT_DIM = 10
+# Optional C1 features (cfg.ppo_rich_state): gap to the next bitrate level, RBs needed to reach it, recent outage,
+# wasted capacity, marginal quality gain of that level, quality shortfall.
+RICH_EXTRA_DIM = 6
 
 # Domain randomization grid shared by every learner (PPO, SAC, TD3, DDPG).
 DR_K_CHOICES = (8, 12, 16, 20)
 DR_N_CHOICES = (25, 36, 52, 79)
+
+
+def state_feat_dim(cfg: SimConfig) -> int:
+    """Per-UAV state width for the configured feature set."""
+    return STATE_FEAT_DIM + (RICH_EXTRA_DIM if cfg.ppo_rich_state else 0)
+
+
+def visible_profiles(ep: ChannelEpisode, t: int, cfg: SimConfig) -> Tuple[np.ndarray, np.ndarray]:
+    """(theta, beta) the scheduler may use at TTI t. Quality is always scored with `ep.true_profiles()` (C4)."""
+    return ep.visible_profiles(t, cfg.content_aware, cfg.theta_base, cfg.beta_base, cfg.content_report_delay_ttis)
+
+
+class RichStateTracker:
+    """Per-UAV features built only from information available at the start of TTI t (previous-TTI outcomes)."""
+
+    def __init__(self, cfg: SimConfig, K: int, N: int, bitrates: np.ndarray) -> None:
+        self.cfg = cfg
+        self.K, self.N = K, N
+        self.bt = np.asarray(bitrates, dtype=float)
+        self.step = float(self.bt[0])
+        self.out_ema = np.zeros(K)
+        self.R_mcs = np.zeros(K)
+        self.R_v = np.zeros(K)
+        self.rbs = np.zeros(K)
+        self.Q = np.zeros(K)
+        self.have_prev = False
+
+    def update(self, R_mcs: np.ndarray, R_v: np.ndarray, x_tk: np.ndarray, Q_tk: np.ndarray) -> None:
+        self.out_ema = 0.8 * self.out_ema + 0.2 * (np.asarray(R_v) <= 0.0)
+        self.R_mcs = np.asarray(R_mcs, dtype=float).copy()
+        self.R_v = np.asarray(R_v, dtype=float).copy()
+        self.rbs = np.sum(x_tk, axis=1).astype(float)
+        self.Q = np.asarray(Q_tk, dtype=float).copy()
+        self.have_prev = True
+
+    def features(self, theta_vis: np.ndarray, r_bar_prev: np.ndarray) -> np.ndarray:
+        K, W = self.K, self.cfg.window_size_t0
+        f = np.zeros((K, RICH_EXTRA_DIM), dtype=np.float32)
+        if not self.have_prev:
+            f[:, 0] = 1.0
+            return f
+        idx = np.searchsorted(self.bt, self.R_mcs + 1e-9, side="right")
+        nxt = np.where(idx < len(self.bt), self.bt[np.minimum(idx, len(self.bt) - 1)], self.R_mcs)
+        gap = np.maximum(nxt - self.R_mcs, 0.0)
+        per_rb = np.where(self.rbs > 0, self.R_mcs / np.maximum(self.rbs, 1.0), 0.0)
+        per_rb = np.maximum(per_rb, 0.2 * self.cfg.rb_bandwidth_mhz * 2.0)
+        fair_share = max(self.N / K, 1.0)
+        f[:, 0] = np.clip(gap / self.step, 0.0, 1.0)                                   # distance to next level
+        f[:, 1] = np.clip(gap / per_rb / fair_share, 0.0, 2.0) * 0.5                    # RBs needed (vs fair share)
+        f[:, 2] = self.out_ema                                                          # recent outage
+        f[:, 3] = np.clip((self.R_mcs - self.R_v) / np.maximum(self.R_mcs, self.step), 0.0, 1.0)  # wasted capacity
+        rb = np.maximum(r_bar_prev, self.cfg.rbar_floor)
+        f[:, 4] = np.clip(theta_vis * np.log10(1.0 + (nxt - self.R_v) / (W * rb)) * 30.0, 0.0, 2.0)  # marginal gain
+        f[:, 5] = np.clip(np.maximum(self.cfg.min_quality_threshold - self.Q, 0.0) / max(self.cfg.min_quality_threshold, 1e-6), 0.0, 1.0)
+        return f
 
 
 class PFRepairReference:
@@ -55,18 +113,27 @@ class PFRepairReference:
     ) -> np.ndarray:
         cfg = self.cfg
         K = self.hist.shape[1]
+        N = ep.cqi_obs.shape[2]
         st = max(0, t - cfg.window_size_t0)
         r_bar = np.full(K, 0.5, dtype=float) if t == 0 else np.maximum(np.mean(self.hist[st:t], axis=0), cfg.rbar_floor)
-        w_ref = (r_bar ** (-1.0)) * (ep.theta_k / cfg.theta_base)
+        th_v, bt_v = visible_profiles(ep, t, cfg)
+        if self.cfg.ppo_ref_mode == "rr":
+            rr_owner = (t * N + np.arange(N)) % K
+            w_ref = np.ones(K, dtype=float)
+        else:
+            rr_owner = None
+            w_ref = (r_bar ** (-1.0)) * (th_v / cfg.theta_base)
         x_ref, _, _, R_v_ref, bler_ref = inner_layer_bitrate_aware(
-            ep.cqi_obs[t], w_ref, ep.distances_2d[t], ep.theta_k, ep.beta_k, self.hist, t, bitrates,
+            ep.cqi_obs[t], w_ref, ep.distances_2d[t], th_v, bt_v, self.hist, t, bitrates,
             rb_bandwidth_mhz=cfg.rb_bandwidth_mhz, window_size=cfg.window_size_t0,
             var_penalty=cfg.var_penalty, distance_boost=cfg.distance_boost,
             pred_cqi_mean=pred_in, cqi_true_t=ep.cqi_true[t], enable_repair=cfg.enable_repair,
+            seed_rr_frac=cfg.rr_seed_frac, rb_cap_factor=cfg.rb_cap_factor, cqi_backoff=cfg.cqi_backoff,
             obs_mean_cqi=obs_mean_raw, bler_steepness=cfg.bler_steepness,
             uplink_power_cap=cfg.uplink_power_cap, power_ref_rbs=cfg.power_ref_rbs,
             eesm_mcs=cfg.eesm_mcs, eesm_beta=cfg.eesm_beta,
             olla_offsets=self.olla.offsets if self.olla is not None else None, rbg_size=cfg.rbg_size,
+            init_owner=rr_owner,
         )
         if self.olla is not None:
             self.olla.update(bler_ref, np.sum(x_ref, axis=1) > 0, rng=rng)
@@ -86,14 +153,27 @@ def shaped_reward(
     """Per-UAV reward shared by all learners: quality gain + fairness gain - penalised outage/shortfall.
 
     Returns (reward_vector, outage_indicator, quality_shortfall) for the learner's own scheduler.
+
+    Credit assignment (`cfg.ppo_credit`): "fleet" gives every UAV the same fleet-mean quality gain, so the per-UAV
+    advantages differ only through the outage/shortfall terms and a per-UAV policy has almost no signal to
+    separate UAVs. "own" credits each UAV with its own quality gain (the sum over UAVs is unchanged); "mixed"
+    is the average of both.
     """
     K = len(Q_tk)
     outage_k = (R_v <= 0.0).astype(float)
     outage_ref = (R_v_ref <= 0.0).astype(float)
     shortfall = np.maximum(cfg.min_quality_threshold - Q_tk, 0.0)
     shortfall_ref = np.maximum(cfg.min_quality_threshold - Q_tk_ref, 0.0)
+    fleet_gain = ((float(np.sum(Q_tk)) - float(np.sum(Q_tk_ref))) / K) * 2.0
+    own_gain = (np.asarray(Q_tk) - np.asarray(Q_tk_ref)) * 2.0
+    if cfg.ppo_credit == "own":
+        q_term = own_gain
+    elif cfg.ppo_credit == "mixed":
+        q_term = 0.5 * own_gain + 0.5 * fleet_gain
+    else:
+        q_term = fleet_gain
     r_vec = (
-        ((float(np.sum(Q_tk)) - float(np.sum(Q_tk_ref))) / K) * 2.0
+        q_term
         + cfg.ppo_fairness_bonus * (jain_fairness_index(Q_tk) - jain_fairness_index(Q_tk_ref))
         - 0.20 * lambda_outage * (outage_k - outage_ref)
         - 0.20 * lambda_quality * (shortfall - shortfall_ref)
@@ -152,11 +232,13 @@ class AttentionActorCritic(nn.Module):
         alpha_max: float = 2.0,
         use_attention: bool = True,
         scalar_alpha: bool = False,
+        priority_gain: float = 0.0,
     ) -> None:
         super().__init__()
         self.alpha_max = alpha_max
         self.use_attention = use_attention
         self.scalar_alpha = scalar_alpha
+        self.priority_gain = float(priority_gain) if not scalar_alpha else 0.0
 
         self.encoder = nn.Sequential(
             nn.Linear(feat_dim, embed_dim),
@@ -169,16 +251,19 @@ class AttentionActorCritic(nn.Module):
         self.actor_head = nn.Sequential(
             nn.Linear(embed_dim * 2, 32),
             nn.ReLU(),
-            nn.Linear(32, 1),
+            nn.Linear(32, 2 if self.priority_gain > 0.0 else 1),
         )
         # State- and UAV-dependent exploration std (a single shared parameter cannot differentiate UAVs)
         self.log_std_head = nn.Sequential(
             nn.Linear(embed_dim * 2, 32),
             nn.ReLU(),
-            nn.Linear(32, 1),
+            nn.Linear(32, 2 if self.priority_gain > 0.0 else 1),
         )
         nn.init.zeros_(self.log_std_head[-1].weight)
         nn.init.constant_(self.log_std_head[-1].bias, -0.8)
+        if self.priority_gain > 0.0:
+            nn.init.zeros_(self.actor_head[-1].weight[1])
+            nn.init.zeros_(self.actor_head[-1].bias[1])
         self.critic_head = nn.Sequential(
             nn.Linear(embed_dim, 32),
             nn.ReLU(),
@@ -195,8 +280,11 @@ class AttentionActorCritic(nn.Module):
             ctx = h.mean(dim=1, keepdim=True).expand_as(h)
         z = self.norm(h + ctx)
         feat = torch.cat([h, ctx], dim=-1)
-        raw_mu = self.actor_head(feat).squeeze(-1)
-        raw_log_std = self.log_std_head(feat).squeeze(-1)
+        raw_mu = self.actor_head(feat)
+        raw_log_std = self.log_std_head(feat)
+        if self.priority_gain <= 0.0:
+            raw_mu = raw_mu.squeeze(-1)
+            raw_log_std = raw_log_std.squeeze(-1)
         if self.scalar_alpha:
             raw_mu = raw_mu.mean(dim=1, keepdim=True).expand_as(raw_mu)
             raw_log_std = raw_log_std.mean(dim=1, keepdim=True).expand_as(raw_log_std)
@@ -210,13 +298,15 @@ class AttentionPPOAgent:
 
     def __init__(self, cfg: SimConfig, seed: int = 42) -> None:
         self.cfg = cfg
+        self.rich_state = bool(cfg.ppo_rich_state)
         self.net = AttentionActorCritic(
-            feat_dim=STATE_FEAT_DIM,
+            feat_dim=state_feat_dim(cfg),
             embed_dim=cfg.ppo_embed_dim,
             num_heads=cfg.ppo_num_heads,
             alpha_max=cfg.ppo_alpha_max,
             use_attention=cfg.use_attention,
             scalar_alpha=cfg.ppo_scalar_alpha,
+            priority_gain=cfg.ppo_priority_gain,
         )
         self.optimizer = torch.optim.Adam(self.net.parameters(), lr=cfg.ppo_lr)
         self.lambda_outage = float(cfg.ppo_outage_penalty)
@@ -232,15 +322,21 @@ class AttentionPPOAgent:
         N: int,
         obs_mean_t: Optional[np.ndarray] = None,
         obs_mean_prev: Optional[np.ndarray] = None,
+        theta_vis: Optional[np.ndarray] = None,
+        beta_vis: Optional[np.ndarray] = None,
+        extra: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        """Construct the (K, 10) permutation-invariant per-UAV state matrix.
+        """Construct the (K, 10) permutation-invariant per-UAV state matrix (K, 16 with `extra`).
 
         Columns are mean CQI, CQI trend, predicted CQI, recent bitrate, last RB share,
-        distance, elevation, video-class theta, video-class beta, and total RB count.
+        distance, elevation, scheduler-visible theta, scheduler-visible beta, and total RB count,
+        followed by the optional rich features from `RichStateTracker`.
         """
         K = ep.cqi_obs.shape[1]
+        theta_vis = ep.theta_k if theta_vis is None else theta_vis
+        beta_vis = ep.beta_k if beta_vis is None else beta_vis
         obs_cqi = (np.mean(ep.cqi_obs[t], axis=1) / 15.0) if obs_mean_t is None else obs_mean_t
-        state = np.empty((K, STATE_FEAT_DIM), dtype=np.float32)
+        state = np.empty((K, STATE_FEAT_DIM + (0 if extra is None else extra.shape[1])), dtype=np.float32)
         state[:, 0] = obs_cqi
         if t > 0:
             prev_m = (np.mean(ep.cqi_obs[t - 1], axis=1) / 15.0) if obs_mean_prev is None else obs_mean_prev
@@ -252,27 +348,50 @@ class AttentionPPOAgent:
         state[:, 4] = last_rb_share
         state[:, 5] = ep.distances_2d[t] * (1.0 / 1600.0)
         state[:, 6] = ep.elev_rad[t] * (2.0 / math.pi)
-        state[:, 7] = ep.theta_k * (1.0 / 1.2)
-        state[:, 8] = ep.beta_k * (1.0 / 200.0)
+        state[:, 7] = theta_vis * (1.0 / 1.2)
+        state[:, 8] = beta_vis * (1.0 / 200.0)
         state[:, 9] = N / 106.0
+        if extra is not None:
+            state[:, STATE_FEAT_DIM:] = extra
         return state
 
-    def act(self, state_np: np.ndarray, deterministic: bool = False) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Sample (or evaluate mean) per-UAV continuous priority exponents alpha_{t,k}."""
+    def act_with_priority(
+        self, state_np: np.ndarray, deterministic: bool = False
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Sample (or evaluate mean) per-UAV alpha_{t,k} and optional bounded priority multiplier exp(beta_{t,k})."""
         s_t = torch.from_numpy(state_np).unsqueeze(0)
         if self.net.training:
             self.net.eval()
+        pgain = self.net.priority_gain
         with torch.inference_mode():
             raw_mu, std, val = self.net(s_t)
             if deterministic:
-                alphas = (self.cfg.ppo_alpha_max * torch.sigmoid(raw_mu)).squeeze(0).numpy()
+                if pgain > 0.0:
+                    alphas = (self.cfg.ppo_alpha_max * torch.sigmoid(raw_mu[..., 0])).squeeze(0).numpy()
+                    betas = (pgain * torch.tanh(raw_mu[..., 1])).squeeze(0).numpy()
+                    prio = np.exp(betas)
+                else:
+                    alphas = (self.cfg.ppo_alpha_max * torch.sigmoid(raw_mu)).squeeze(0).numpy()
+                    prio = np.ones_like(alphas)
                 zeros = np.zeros_like(alphas)
-                return alphas, raw_mu.squeeze(0).numpy(), zeros, val.squeeze(0).numpy()
+                return alphas, prio, raw_mu.squeeze(0).numpy(), zeros, val.squeeze(0).numpy()
             dist = torch.distributions.Normal(raw_mu, std)
             z_sample = dist.sample()
-            log_prob = dist.log_prob(z_sample).squeeze(0).numpy()
-            alphas = (self.cfg.ppo_alpha_max * torch.sigmoid(z_sample)).squeeze(0).numpy()
-        return alphas, z_sample.squeeze(0).numpy(), log_prob, val.squeeze(0).numpy()
+            lp = dist.log_prob(z_sample)
+            if pgain > 0.0:
+                lp = lp.sum(dim=-1)
+                alphas = (self.cfg.ppo_alpha_max * torch.sigmoid(z_sample[..., 0])).squeeze(0).numpy()
+                betas = (pgain * torch.tanh(z_sample[..., 1])).squeeze(0).numpy()
+                prio = np.exp(betas)
+            else:
+                alphas = (self.cfg.ppo_alpha_max * torch.sigmoid(z_sample)).squeeze(0).numpy()
+                prio = np.ones_like(alphas)
+        return alphas, prio, z_sample.squeeze(0).numpy(), lp.squeeze(0).numpy(), val.squeeze(0).numpy()
+
+    def act(self, state_np: np.ndarray, deterministic: bool = False) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Sample (or evaluate mean) per-UAV continuous priority exponents alpha_{t,k}."""
+        alphas, _, raw_act, log_prob, val = self.act_with_priority(state_np, deterministic=deterministic)
+        return alphas, raw_act, log_prob, val
 
     def update(self, trajectory: List[Dict[str, Any]], last_val: Optional[np.ndarray] = None) -> Tuple[float, float]:
         """Run per-UAV PPO-Clip policy and value updates with vectorized GAE."""
@@ -302,8 +421,12 @@ class AttentionPPOAgent:
         for _ in range(self.cfg.ppo_epochs):
             raw_mu, std, val = self.net(states_t)
             dist = torch.distributions.Normal(raw_mu, std)
-            new_lp = dist.log_prob(actions_t)
-            entropy = dist.entropy().mean()
+            if self.net.priority_gain > 0.0:
+                new_lp = dist.log_prob(actions_t).sum(dim=-1)
+                entropy = dist.entropy().sum(dim=-1).mean()
+            else:
+                new_lp = dist.log_prob(actions_t)
+                entropy = dist.entropy().mean()
 
             ratio = torch.exp(new_lp - old_lp_t)
             surr1 = ratio * adv_t
@@ -341,11 +464,12 @@ def train_attention_ppo(
         k_dr = int(rng.choice(DR_K_CHOICES))
         n_dr = int(rng.choice(DR_N_CHOICES))
         ep = sim.generate(K=k_dr, N=n_dr, T=cfg.ppo_episode_steps, seed=seed + 5000 + ep_idx)
-        pred_cqi = (
-            predict_cqi_sequence(predictor, ep, cfg.lstm_history)
-            if (predictor is not None and cfg.use_predictor)
-            else np.mean(ep.cqi_obs, axis=2)
-        )
+        if predictor is not None and cfg.use_predictor:
+            _pred_h, _pred_u = predict_cqi_with_uncertainty(predictor, ep, cfg.lstm_history)
+            pred_cqi, pred_std = effective_cqi_forecast(_pred_h, _pred_u, cfg.predictor_multistep_blend)
+        else:
+            pred_cqi = np.mean(ep.cqi_obs, axis=2)
+            pred_std = None
         obs_m_all = np.mean(ep.cqi_obs, axis=2) / 15.0
 
         T, K, N = ep.cqi_obs.shape
@@ -358,6 +482,7 @@ def train_attention_ppo(
             else None
         )
 
+        rich = RichStateTracker(cfg, K, N, bitrates) if cfg.ppo_rich_state else None
         trajectory: List[Dict[str, Any]] = []
         ep_reward = 0.0
         ep_alphas = []
@@ -369,20 +494,25 @@ def train_attention_ppo(
             st = max(0, t - cfg.window_size_t0)
             r_bar_prev = np.full(K, 0.5, dtype=float) if t == 0 else np.maximum(np.mean(R_v_hist[st:t], axis=0), cfg.rbar_floor)
             pred_in = pred_cqi[t] if (predictor is not None and cfg.use_predictor and cfg.predictor_in_weights) else None
+            pred_std_in = pred_std[t] if (pred_std is not None and cfg.use_predictor and cfg.predictor_in_weights) else None
+            th_v, bt_v = visible_profiles(ep, t, cfg)
+            th_true, bt_true = ep.true_at(t)
             state_t = agent.build_uav_state(
                 ep, t, pred_cqi[t], r_bar_prev, last_rb_share, N,
                 obs_mean_t=obs_m_all[t], obs_mean_prev=obs_m_all[t - 1] if t > 0 else None,
+                theta_vis=th_v, beta_vis=bt_v,
+                extra=rich.features(th_v, r_bar_prev) if rich is not None else None,
             )
-            alphas, raw_act, log_p, val = agent.act(state_t, deterministic=False)
+            alphas, prio_mult, raw_act, log_p, val = agent.act_with_priority(state_t, deterministic=False)
             ep_alphas.append(alphas)
 
-            weights = (r_bar_prev ** (-alphas)) * (ep.theta_k / cfg.theta_base)
-            x_tk, _, _, R_v, bler = inner_layer_bitrate_aware(
+            weights = (r_bar_prev ** (-alphas)) * prio_mult * (th_v / cfg.theta_base)
+            x_tk, _, R_mcs_t, R_v, bler = inner_layer_bitrate_aware(
                 ep.cqi_obs[t],
                 weights,
                 ep.distances_2d[t],
-                ep.theta_k,
-                ep.beta_k,
+                th_v,
+                bt_v,
                 R_v_hist,
                 t,
                 bitrates,
@@ -391,9 +521,16 @@ def train_attention_ppo(
                 var_penalty=cfg.var_penalty,
                 distance_boost=cfg.distance_boost,
                 pred_cqi_mean=pred_in,
+                pred_cqi_std=pred_std_in,
+                pred_uncertainty_k=cfg.predictor_uncertainty_k,
+                pred_up_gain=cfg.predictor_up_gain,
+                pred_down_gain=cfg.predictor_down_gain,
+                content_marginal_c3=cfg.content_marginal_c3,
+                min_quality_threshold=cfg.min_quality_threshold,
                 cqi_true_t=ep.cqi_true[t],
                 enable_repair=cfg.enable_repair,
                 seed_rr_frac=cfg.rr_seed_frac,
+                rb_cap_factor=cfg.rb_cap_factor, cqi_backoff=cfg.cqi_backoff,
                 obs_mean_cqi=obs_m_all[t] * 15.0,
                 bler_steepness=cfg.bler_steepness,
                 uplink_power_cap=cfg.uplink_power_cap,
@@ -411,8 +548,10 @@ def train_attention_ppo(
 
             R_v_hist[t] = R_v
             last_rb_share = np.sum(x_tk, axis=1) / float(N)
-            Q_tk, _, _ = compute_video_quality(R_v_hist, t, cfg.window_size_t0, ep.theta_k, ep.beta_k)
-            Q_tk_ref, _, _ = compute_video_quality(ref.hist, t, cfg.window_size_t0, ep.theta_k, ep.beta_k)
+            Q_tk, _, _ = compute_video_quality(R_v_hist, t, cfg.window_size_t0, th_true, bt_true)
+            Q_tk_ref, _, _ = compute_video_quality(ref.hist, t, cfg.window_size_t0, th_true, bt_true)
+            if rich is not None:
+                rich.update(R_mcs_t, R_v, x_tk, Q_tk)
 
             r_vec, outage_k, shortfall = shaped_reward(
                 cfg, Q_tk, Q_tk_ref, R_v, R_v_ref, agent.lambda_outage, agent.lambda_quality
@@ -432,9 +571,12 @@ def train_attention_ppo(
             )
 
         r_bar_end = np.maximum(np.mean(R_v_hist[max(0, T - cfg.window_size_t0) :], axis=0), cfg.rbar_floor)
+        th_e, bt_e = visible_profiles(ep, T - 1, cfg)
         state_end = agent.build_uav_state(
             ep, T - 1, pred_cqi[T - 1], r_bar_end, last_rb_share, N,
             obs_mean_t=obs_m_all[T - 1], obs_mean_prev=obs_m_all[T - 2] if T > 1 else None,
+            theta_vis=th_e, beta_vis=bt_e,
+            extra=rich.features(th_e, r_bar_end) if rich is not None else None,
         )
         _, _, _, last_val = agent.act(state_end, deterministic=True)
         p_loss, v_loss = agent.update(trajectory, last_val=last_val)

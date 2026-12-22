@@ -21,8 +21,11 @@ from uav_opt.agents.ppo import (
     STATE_FEAT_DIM,
     AttentionPPOAgent,
     PFRepairReference,
+    RichStateTracker,
     shaped_reward,
+    state_feat_dim,
     update_duals,
+    visible_profiles,
 )
 from uav_opt.agents.predictor import predict_cqi_sequence
 from uav_opt.channel_a2g import LAWNChannelSimulator
@@ -94,9 +97,10 @@ class _OffPolicyBase:
     def __init__(self, cfg: SimConfig, seed: int = 42, stochastic: bool = True) -> None:
         self.cfg = cfg
         self.rng = np.random.default_rng(seed)
-        self.actor = PerUAVActor(STATE_FEAT_DIM, 64, cfg.ppo_alpha_max, stochastic=stochastic)
-        self.critic = TwinQCritic(STATE_FEAT_DIM, 64)
-        self.critic_target = TwinQCritic(STATE_FEAT_DIM, 64)
+        fdim = state_feat_dim(cfg)
+        self.actor = PerUAVActor(fdim, 64, cfg.ppo_alpha_max, stochastic=stochastic)
+        self.critic = TwinQCritic(fdim, 64)
+        self.critic_target = TwinQCritic(fdim, 64)
         self.critic_target.load_state_dict(self.critic.state_dict())
         self.actor_opt = torch.optim.Adam(self.actor.parameters(), lr=1e-3)
         self.critic_opt = torch.optim.Adam(self.critic.parameters(), lr=1e-3)
@@ -188,7 +192,7 @@ class TD3Agent(_OffPolicyBase):
 
     def __init__(self, cfg: SimConfig, seed: int = 42, policy_noise: float = 0.15) -> None:
         super().__init__(cfg, seed=seed, stochastic=False)
-        self.actor_target = PerUAVActor(STATE_FEAT_DIM, 64, cfg.ppo_alpha_max, stochastic=False)
+        self.actor_target = PerUAVActor(state_feat_dim(cfg), 64, cfg.ppo_alpha_max, stochastic=False)
         self.actor_target.load_state_dict(self.actor.state_dict())
         self.policy_noise = policy_noise
         self.step_count = 0
@@ -240,7 +244,7 @@ class DDPGAgent(_OffPolicyBase):
 
     def __init__(self, cfg: SimConfig, seed: int = 42, noise_std: float = 0.15) -> None:
         super().__init__(cfg, seed=seed, stochastic=False)
-        self.actor_target = PerUAVActor(STATE_FEAT_DIM, 64, cfg.ppo_alpha_max, stochastic=False)
+        self.actor_target = PerUAVActor(state_feat_dim(cfg), 64, cfg.ppo_alpha_max, stochastic=False)
         self.actor_target.load_state_dict(self.actor.state_dict())
         self.noise_std = noise_std
 
@@ -325,28 +329,34 @@ def train_offpolicy_agent(
         last_rb_share = np.full(K, 1.0 / K, dtype=float)
         olla = OLLAController(K, target_bler=cfg.olla_target_bler, step_up=cfg.olla_step_up) if cfg.olla_enabled else None
 
+        rich = RichStateTracker(cfg, K, N, bitrates) if cfg.ppo_rich_state else None
         ep_reward = 0.0
         ep_alphas: List[np.ndarray] = []
         ep_outages: List[float] = []
         ep_ref_outages: List[float] = []
         ep_shortfalls: List[float] = []
         c_losses: List[float] = []
+        th0, bt0 = visible_profiles(ep, 0, cfg)
         s = AttentionPPOAgent.build_uav_state(
-            ep, 0, pred_cqi[0], np.full(K, 0.5), last_rb_share, N, obs_mean_t=obs_m_all[0]
+            ep, 0, pred_cqi[0], np.full(K, 0.5), last_rb_share, N, obs_mean_t=obs_m_all[0],
+            theta_vis=th0, beta_vis=bt0,
+            extra=rich.features(th0, np.full(K, 0.5)) if rich is not None else None,
         )
         for t in range(T):
             alphas, _, _, _ = agent.act(s, deterministic=False)
             ep_alphas.append(alphas)
             st = max(0, t - cfg.window_size_t0)
             r_bar_prev = np.full(K, 0.5, dtype=float) if t == 0 else np.maximum(np.mean(R_v_hist[st:t], axis=0), cfg.rbar_floor)
-            weights = (r_bar_prev ** (-alphas)) * (ep.theta_k / cfg.theta_base)
+            th_v, bt_v = visible_profiles(ep, t, cfg)
+            th_true, bt_true = ep.true_at(t)
+            weights = (r_bar_prev ** (-alphas)) * (th_v / cfg.theta_base)
             pred_in = pred_cqi[t] if (predictor is not None and cfg.use_predictor and cfg.predictor_in_weights) else None
-            x_tk, _, _, R_v, bler = inner_layer_bitrate_aware(
-                ep.cqi_obs[t], weights, ep.distances_2d[t], ep.theta_k, ep.beta_k,
+            x_tk, _, R_mcs_t, R_v, bler = inner_layer_bitrate_aware(
+                ep.cqi_obs[t], weights, ep.distances_2d[t], th_v, bt_v,
                 R_v_hist, t, bitrates, rb_bandwidth_mhz=cfg.rb_bandwidth_mhz,
                 window_size=cfg.window_size_t0, var_penalty=cfg.var_penalty,
                 distance_boost=cfg.distance_boost, pred_cqi_mean=pred_in,
-                cqi_true_t=ep.cqi_true[t], enable_repair=cfg.enable_repair, seed_rr_frac=cfg.rr_seed_frac,
+                cqi_true_t=ep.cqi_true[t], enable_repair=cfg.enable_repair, seed_rr_frac=cfg.rr_seed_frac, rb_cap_factor=cfg.rb_cap_factor, cqi_backoff=cfg.cqi_backoff,
                 obs_mean_cqi=obs_m_all[t] * 15.0, bler_steepness=cfg.bler_steepness,
                 uplink_power_cap=cfg.uplink_power_cap, power_ref_rbs=cfg.power_ref_rbs,
                 eesm_mcs=cfg.eesm_mcs, eesm_beta=cfg.eesm_beta,
@@ -358,8 +368,10 @@ def train_offpolicy_agent(
 
             R_v_hist[t] = R_v
             last_rb_share = np.sum(x_tk, axis=1) / float(N)
-            Q_tk, _, _ = compute_video_quality(R_v_hist, t, cfg.window_size_t0, ep.theta_k, ep.beta_k)
-            Q_tk_ref, _, _ = compute_video_quality(ref.hist, t, cfg.window_size_t0, ep.theta_k, ep.beta_k)
+            Q_tk, _, _ = compute_video_quality(R_v_hist, t, cfg.window_size_t0, th_true, bt_true)
+            Q_tk_ref, _, _ = compute_video_quality(ref.hist, t, cfg.window_size_t0, th_true, bt_true)
+            if rich is not None:
+                rich.update(R_mcs_t, R_v, x_tk, Q_tk)
             r_vec, outage_k, shortfall = shaped_reward(
                 cfg, Q_tk, Q_tk_ref, R_v, R_v_ref, agent.lambda_outage, agent.lambda_quality
             )
@@ -371,9 +383,12 @@ def train_offpolicy_agent(
 
             nt = min(t + 1, T - 1)
             r_bar_next = np.maximum(np.mean(R_v_hist[max(0, nt - cfg.window_size_t0) : t + 1], axis=0), cfg.rbar_floor)
+            th_n, bt_n = visible_profiles(ep, nt, cfg)
             sn = AttentionPPOAgent.build_uav_state(
                 ep, nt, pred_cqi[nt], r_bar_next, last_rb_share, N,
                 obs_mean_t=obs_m_all[nt], obs_mean_prev=obs_m_all[t],
+                theta_vis=th_n, beta_vis=bt_n,
+                extra=rich.features(th_n, r_bar_next) if rich is not None else None,
             )
             agent.store(s, alphas.astype(np.float32), r_vec, sn, t == T - 1)
             if t % 4 == 0:
