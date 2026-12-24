@@ -67,6 +67,7 @@ def run_multi_seed_benchmark(
         modes.append("DQN (C3-trained) + C3 Repair")
     if ppo_agent is not None:
         modes.insert(0, "Proposed (C1-C5)")
+    modes.insert(0, "Lyapunov-MU + C2-ACI + C3")
 
     per_seed_rows: List[Dict[str, Any]] = []
     distance_rows: List[Dict[str, Any]] = []

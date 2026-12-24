@@ -1,5 +1,7 @@
 # Multi-UAV Video Uplink: Ladder-Aware Repair for Radio Resource Management
 
+For the updated C1, C2 and C4 implementation and matched evaluation commands, see [C1, C2 and C4 changes](docs/c124_changes.md). The historical results below predate these changes.
+
 Implementation, reproduction and extension of Mao, Wu and Shen, *"Learning-Based Radio Resource Management and Bitrate Adaptation for Multi-UAV Video Surveillance over Low-Altitude Wireless Networks"* (IEEE JSTSP, 2026; `Basepaper.pdf`).
 
 **Main finding.** A scheduler-agnostic *ladder-aware repair step* (C3) recovers quantization waste at the base station. It improves video quality by 16 to 31 percent over PF, Round Robin and the paper's DQN on a 3GPP air-to-ground channel, and cuts outage from 67 - 82 percent to 18 - 34 percent. A learned fairness exponent adds only about 1 percent on top. Per-UAV attention-PPO (C1) and the LSTM channel predictor (C2) did not help and are reported as negative results.

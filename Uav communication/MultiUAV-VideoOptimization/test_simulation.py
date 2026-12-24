@@ -97,6 +97,8 @@ def test_video_quality_and_jain_fairness() -> None:
 
 
 def test_agents_smoke_step() -> None:
+    from uav_opt.agents.predictor import ChannelPredictorGRU
+
     set_global_seed(42)
     cfg = SimConfig(
         num_uavs=8,
@@ -107,8 +109,10 @@ def test_agents_smoke_step() -> None:
         lstm_epochs=2,
     )
     predictor, stats = train_cqi_predictor(cfg, seed=42)
-    assert isinstance(predictor, ChannelPredictorLSTM)
+    assert isinstance(predictor, (ChannelPredictorGRU, ChannelPredictorLSTM))
     assert "lstm_mae" in stats
+    lstm_pred, _ = train_cqi_predictor(replace_cfg(cfg, predictor_type="lstm"), seed=42)
+    assert isinstance(lstm_pred, ChannelPredictorLSTM)
 
     dqn_agent, dqn_hist = train_base_dqn(cfg, seed=42)
     assert isinstance(dqn_agent, BasePaperDQNAgent)
@@ -623,6 +627,68 @@ def test_c1_priority_gain_and_c2_uncertainty_heads() -> None:
     alphas, prio, raw, lp, val = agent.act_with_priority(s, deterministic=False)
     assert alphas.shape == (6,) and prio.shape == (6,) and raw.shape == (6, 2)
     assert np.all(prio >= np.exp(-0.5) - 1e-6) and np.all(prio <= np.exp(0.5) + 1e-6)
+
+
+def test_c2_gru_ridge_and_aci_causality() -> None:
+    from uav_opt.agents.predictor import (
+        AdaptiveConformalCalibrator,
+        ChannelPredictorGRU,
+        ChannelPredictorRidge,
+        calibrate_episode_forecasts,
+        effective_cqi_forecast,
+        predict_cqi_with_uncertainty,
+    )
+
+    cfg = SimConfig(
+        num_uavs=6, total_rbs=16, eval_steps=50, lstm_epochs=2,
+        predictor_type="gru", predictor_train_episodes=2, conformal_enabled=True,
+    )
+    gru, stats_g = train_cqi_predictor(cfg, seed=7)
+    assert isinstance(gru, ChannelPredictorGRU)
+    assert stats_g["predictor_type"] == "gru"
+
+    cfg_r = replace_cfg(cfg, predictor_type="ridge")
+    ridge, stats_r = train_cqi_predictor(cfg_r, seed=7)
+    assert isinstance(ridge, ChannelPredictorRidge)
+    assert stats_r["predictor_type"] == "ridge"
+
+    ep = LAWNChannelSimulator(cfg).generate(K=6, N=16, T=50, seed=11)
+    for mdl in (gru, ridge):
+        f1, u1 = predict_cqi_with_uncertainty(mdl, ep, cfg.lstm_history)
+        pm1, ps1 = effective_cqi_forecast(f1, u1, cfg.predictor_multistep_blend)
+        cal1, tr1, cov1, _ = calibrate_episode_forecasts(pm1, ps1, ep, cfg)
+        assert cal1.shape == (50, 6) and tr1.shape == (50, 6)
+        assert 0.0 <= cov1 <= 100.0
+        # Strict causality: corrupting future CQI reports cannot affect past forecasts or calibration
+        ep_mod = LAWNChannelSimulator(cfg).generate(K=6, N=16, T=50, seed=11)
+        ep_mod.cqi_obs[30:] = 1
+        f2, u2 = predict_cqi_with_uncertainty(mdl, ep_mod, cfg.lstm_history)
+        pm2, ps2 = effective_cqi_forecast(f2, u2, cfg.predictor_multistep_blend)
+        cal2, _, _, _ = calibrate_episode_forecasts(pm2, ps2, ep_mod, cfg)
+        assert np.allclose(f1[:30], f2[:30])
+        assert np.allclose(cal1[:30], cal2[:30])
+
+    # ACI raises delta when persistent overshoot occurs
+    aci = AdaptiveConformalCalibrator(num_uavs=4, target_miscoverage=0.15, lr=0.05)
+    for _ in range(15):
+        aci.update(np.full(4, 10.0), np.full(4, 6.0))
+    assert np.all(aci.delta > 2.0) and np.all(aci.trust < 0.8)
+
+
+def test_c1_twotimescale_lyapunov_and_c4_metrics() -> None:
+    from uav_opt.agents.predictor import train_cqi_predictor
+
+    cfg = SimConfig(
+        num_uavs=8, total_rbs=24, eval_steps=60, lstm_epochs=2,
+        predictor_type="ridge", predictor_train_episodes=2, outer_interval=5,
+    )
+    pred, _ = train_cqi_predictor(cfg, seed=5)
+    ep = LAWNChannelSimulator(cfg).generate(K=8, N=24, T=60, seed=19)
+    res = evaluate_scheduler(ep, "Lyapunov-MU + C2-ACI + C3", cfg, predictor=pred)
+    assert np.all(res["x_hist"].sum(axis=1) <= cfg.total_rbs)
+    assert res["outer_ms_per_tti"] < 0.2
+    for key in ("aoi_mean_ms", "aoi_p95_ms", "q_high", "q_low", "weighted_qoe", "waste_selected_mbps", "p99_ms_per_tti", "conformal_coverage_pct"):
+        assert key in res
 
 
 def replace_cfg(cfg: SimConfig, **kw) -> SimConfig:

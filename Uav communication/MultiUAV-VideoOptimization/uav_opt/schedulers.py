@@ -8,11 +8,10 @@ from typing import Any, Dict, Optional
 import numpy as np
 
 from uav_opt.agents.dqn import BasePaperDQNAgent
-from uav_opt.agents.ppo import AttentionPPOAgent, RichStateTracker, visible_profiles
+from uav_opt.agents.ppo import AttentionPPOAgent, RichStateTracker, learned_priority_weights, lyapunov_priority_weights, visible_profiles
 from uav_opt.agents.predictor import (
-    ChannelPredictorLSTM,
+    calibrate_episode_forecasts,
     effective_cqi_forecast,
-    predict_cqi_sequence,
     predict_cqi_with_uncertainty,
 )
 from uav_opt.channel_a2g import ChannelEpisode
@@ -68,13 +67,25 @@ def evaluate_scheduler(
     Q_tk_hist = np.zeros((T, K), dtype=float)
     bw_uav_hist = np.zeros((T, K), dtype=float)
     waste_hist = np.zeros(T, dtype=float)
+    waste_sel_hist = np.zeros(T, dtype=float)
     bler_hist = np.zeros((T, K), dtype=float)
     x_history = np.zeros((T, K, N), dtype=int)
     alpha_hist = np.zeros((T, K), dtype=float)
+    aoi_hist = np.zeros((T, K), dtype=float)
+    per_tti_ms = np.zeros(T, dtype=float)
+    outer_ms_arr = np.zeros(T, dtype=float)
+    inner_ms_arr = np.zeros(T, dtype=float)
 
-    if predictor is not None and cfg.use_predictor and mode == "Proposed (C1-C5)":
+    use_pred_mode = mode in ("Proposed (C1-C5)", "Lyapunov-MU + C2-ACI + C3")
+    conformal_cov_pct = float("nan")
+    trust_score_mean = 1.0
+    if predictor is not None and cfg.use_predictor and use_pred_mode:
         _pred_h, _pred_u = predict_cqi_with_uncertainty(predictor, ep, cfg.lstm_history)
         pred_cqi, pred_std = effective_cqi_forecast(_pred_h, _pred_u, cfg.predictor_multistep_blend)
+        if cfg.conformal_enabled:
+            pred_std, trust_hist, conformal_cov_pct, trust_score_mean = calibrate_episode_forecasts(
+                pred_cqi, pred_std, ep, cfg
+            )
     else:
         pred_cqi = np.mean(ep.cqi_obs, axis=2)
         pred_std = None
@@ -91,6 +102,12 @@ def evaluate_scheduler(
     t_sched_total = 0.0
     win_prev_sum = np.zeros(K, dtype=float)
     W = cfg.window_size_t0
+    z_out = np.zeros(K, dtype=float)
+    aoi_vec = np.zeros(K, dtype=float)
+    hyst_up_cnt = np.zeros(K, dtype=int)
+    outer_L = max(1, int(cfg.outer_interval))
+    cached_alphas = np.ones(K, dtype=float)
+    cached_prio = np.ones(K, dtype=float)
 
     use_true_cqi = ep.cqi_true if cfg.scenario == "a2g" else None
     use_cap = bool(cfg.scenario == "a2g" and cfg.uplink_power_cap)
@@ -127,6 +144,7 @@ def evaluate_scheduler(
         r_bar_prev = np.full(K, 0.5, dtype=float) if t == 0 else np.maximum(sum_prev_full * (1.0 / win_cnt), cfg.rbar_floor)
 
         t0 = time.perf_counter()
+        t_inner_start = t0
 
         olla_off = olla.offsets if olla is not None else None
 
@@ -286,6 +304,47 @@ def evaluate_scheduler(
                 min_quality_threshold=cfg.min_quality_threshold,
             )
 
+        elif mode == "Lyapunov-MU + C2-ACI + C3":
+            use_pred = predictor is not None and cfg.use_predictor
+            pred_in = pred_cqi[t] if use_pred else None
+            pred_std_in = pred_std[t] if (use_pred and pred_std is not None) else None
+            weights = lyapunov_priority_weights(r_bar_prev, th_v, z_out, aoi_vec, cfg, use_content=cfg.content_aware)
+            alpha_hist[t] = 1.0
+            t_inner_start = time.perf_counter()
+            x_tk, _, R_mcs, R_v, bler = inner_layer_bitrate_aware(
+                cqi_obs_t,
+                weights,
+                ep.distances_2d[t],
+                th_v,
+                bt_v,
+                R_v_hist,
+                t,
+                bt_grid,
+                rb_bandwidth_mhz=cfg.rb_bandwidth_mhz,
+                window_size=cfg.window_size_t0,
+                var_penalty=cfg.var_penalty,
+                distance_boost=cfg.distance_boost,
+                pred_cqi_mean=pred_in if (use_pred and cfg.predictor_in_weights) else None,
+                pred_cqi_std=pred_std_in if (use_pred and cfg.predictor_in_weights) else None,
+                pred_uncertainty_k=cfg.predictor_uncertainty_k,
+                pred_up_gain=cfg.predictor_up_gain,
+                pred_down_gain=cfg.predictor_down_gain,
+                content_marginal_c3=cfg.content_marginal_c3,
+                min_quality_threshold=cfg.min_quality_threshold,
+                cqi_true_t=cqi_true_use,
+                enable_repair=cfg.enable_repair,
+                seed_rr_frac=cfg.rr_seed_frac, rb_cap_factor=cfg.rb_cap_factor, cqi_backoff=cfg.cqi_backoff,
+                obs_mean_cqi=obs_mean_raw_all[t],
+                prev_sum_k=win_prev_sum,
+                bler_steepness=cfg.bler_steepness,
+                uplink_power_cap=use_cap,
+                power_ref_rbs=cfg.power_ref_rbs,
+                eesm_mcs=use_eesm,
+                eesm_beta=cfg.eesm_beta,
+                olla_offsets=olla_off,
+                rbg_size=cfg.rbg_size,
+            )
+
         elif mode in (
             "Proposed (C1-C5)",
             "Ablation: PPO + C3 (No LSTM)",
@@ -296,19 +355,23 @@ def evaluate_scheduler(
             obs_mean_raw = obs_mean_raw_all[t]
             pred_in = pred_cqi[t] if use_pred else obs_mean_raw
             pred_std_in = pred_std[t] if (use_pred and pred_std is not None) else None
-            state_t = AttentionPPOAgent.build_uav_state(
-                ep, t, pred_in, r_bar_prev, last_rb_share, N,
-                obs_mean_t=obs_mean_all[t], obs_mean_prev=obs_mean_all[t - 1] if t > 0 else None,
-                theta_vis=th_v, beta_vis=bt_v,
-                extra=rich.features(th_v, r_bar_prev) if rich is not None else None,
-            )
-            if hasattr(ppo_agent, "act_with_priority"):
-                alphas, prio_mult, _, _, _ = ppo_agent.act_with_priority(state_t, deterministic=True)
-            else:
-                alphas, _, _, _ = ppo_agent.act(state_t, deterministic=True)
-                prio_mult = np.ones_like(alphas)
+            # Two-timescale O-RAN Near-RT/dApp split: query neural policy every outer_interval TTIs
+            if t % outer_L == 0:
+                state_t = AttentionPPOAgent.build_uav_state(
+                    ep, t, pred_in, r_bar_prev, last_rb_share, N,
+                    obs_mean_t=obs_mean_all[t], obs_mean_prev=obs_mean_all[t - 1] if t > 0 else None,
+                    theta_vis=th_v, beta_vis=bt_v,
+                    extra=rich.features(th_v, r_bar_prev) if rich is not None else None,
+                )
+                if hasattr(ppo_agent, "act_with_priority"):
+                    cached_alphas, cached_prio, _, _, _ = ppo_agent.act_with_priority(state_t, deterministic=True)
+                else:
+                    cached_alphas, _, _, _ = ppo_agent.act(state_t, deterministic=True)
+                    cached_prio = np.ones_like(cached_alphas)
+            alphas, prio_mult = cached_alphas, cached_prio
             alpha_hist[t] = alphas
-            weights = (r_bar_prev ** (-alphas)) * prio_mult * (th_v / cfg.theta_base)
+            weights = learned_priority_weights(r_bar_prev, alphas, prio_mult, th_v, bt_v, cfg)
+            t_inner_start = time.perf_counter()
             x_tk, _, R_mcs, R_v, bler = inner_layer_bitrate_aware(
                 cqi_obs_t,
                 weights,
@@ -345,7 +408,11 @@ def evaluate_scheduler(
         else:
             raise ValueError(f"Unknown scheduler mode: {mode}")
 
-        t_sched_total += (time.perf_counter() - t0) * 1000.0
+        t_end = time.perf_counter()
+        per_tti_ms[t] = (t_end - t0) * 1000.0
+        outer_ms_arr[t] = max((t_inner_start - t0) * 1000.0, 0.0)
+        inner_ms_arr[t] = (t_end - t_inner_start) * 1000.0
+        t_sched_total += per_tti_ms[t]
 
         if n_ret > 0:
             x_full = np.zeros((K, N), dtype=int)
@@ -356,7 +423,14 @@ def evaluate_scheduler(
             olla.update(bler, np.sum(x_tk, axis=1) > 0, rng=olla_rng)
 
         r_v_nom = np.where(bler < 0.999999, R_v / np.maximum(1.0 - bler, 1e-6), 0.0)
-        if cfg.bitrate_hysteresis_mbps > 0.0 and t > 0:
+        if cfg.hysteresis_up_ttis > 1 and t > 0:
+            want_up = (r_v_nom > prev_rv_nom + 1e-9) & (prev_rv_nom > 0.0)
+            hyst_up_cnt = np.where(want_up, hyst_up_cnt + 1, 0)
+            block_up = want_up & (hyst_up_cnt < cfg.hysteresis_up_ttis)
+            r_v_nom = np.where(block_up, prev_rv_nom, r_v_nom)
+            R_v = r_v_nom * (1.0 - bler)
+            hyst_up_cnt = np.where(r_v_nom > prev_rv_nom + 1e-9, 0, hyst_up_cnt)
+        elif cfg.bitrate_hysteresis_mbps > 0.0 and t > 0:
             keep = (
                 (prev_rv_nom > 0.0)
                 & (prev_rv_nom <= R_mcs + 1e-9)
@@ -381,10 +455,14 @@ def evaluate_scheduler(
         Q_tk, Q_t, _ = compute_video_quality(R_v_hist, t, cfg.window_size_t0, th_true, bt_true)
         if rich is not None:
             rich.update(R_mcs, R_v, x_tk, Q_tk)
+        z_out = np.maximum(z_out + (R_v <= 0.01).astype(float) - cfg.lyap_target_outage, 0.0)
+        aoi_vec = np.where(R_v > 0.01, 0.0, aoi_vec + cfg.tti_duration_ms)
+        aoi_hist[t] = aoi_vec
         Q_t_hist[t] = Q_t
         Q_tk_hist[t] = Q_tk
         bw_uav_hist[t] = np.sum(x_tk, axis=1) * cfg.rb_bandwidth_mhz
         waste_hist[t] = np.sum(np.maximum(R_mcs - R_v, 0.0))
+        waste_sel_hist[t] = np.sum(np.maximum(R_mcs - r_v_nom, 0.0))
 
     w = min(cfg.warmup_ttis, max(0, T - 10))
     avg_q_per_uav = np.mean(Q_tk_hist[w:], axis=0)
@@ -394,6 +472,21 @@ def evaluate_scheduler(
     p95_lat_ms, mean_buf_pkts, harq_drop_rate = harq.summary() if harq is not None else (cfg.tti_duration_ms, 0.0, 0.0)
     dur_s = max((T - w - 1) * cfg.tti_duration_ms * 1e-3, 1e-6)
     switches_per_sec = float(np.sum(np.abs(np.diff(rv_nom_hist[w:], axis=0)) > 1e-6)) / (K * dur_s) if T - w > 1 else 0.0
+
+    # C4 class-stratified QoE metrics (always scored against TRUE profiles)
+    th_all_true, _ = ep.true_profiles()
+    th_w = th_all_true[w:]
+    q_w = Q_tk_hist[w:]
+    out_w = (R_v_hist[w:] <= 0.01).astype(float)
+    hi_mask = th_w > 1.05
+    lo_mask = th_w < 0.90
+    med_mask = (~hi_mask) & (~lo_mask)
+    q_high = float(np.mean(q_w[hi_mask])) if np.any(hi_mask) else float(np.mean(q_w))
+    q_med = float(np.mean(q_w[med_mask])) if np.any(med_mask) else float(np.mean(q_w))
+    q_low = float(np.mean(q_w[lo_mask])) if np.any(lo_mask) else float(np.mean(q_w))
+    outage_high_pct = float(np.mean(out_w[hi_mask]) * 100.0) if np.any(hi_mask) else float(np.mean(out_w) * 100.0)
+    mw = np.where(hi_mask, cfg.mission_weight_high, np.where(lo_mask, cfg.mission_weight_low, cfg.mission_weight_med))
+    weighted_qoe = float(np.mean(np.sum(mw * q_w, axis=1) / np.maximum(np.mean(mw, axis=1), 1e-9)))
 
     return {
         "mode": mode,
@@ -405,6 +498,7 @@ def evaluate_scheduler(
         "R_v_hist": R_v_hist,
         "bw_uav": bw_uav_hist,
         "waste_mbps": waste_hist,
+        "waste_selected_mbps": waste_sel_hist,
         "bler_hist": bler_hist,
         "x_hist": x_history,
         "alpha_hist": alpha_hist,
@@ -416,5 +510,17 @@ def evaluate_scheduler(
         "harq_drop_rate": harq_drop_rate,
         "switches_per_sec": switches_per_sec,
         "switches_per_sec_seg": segment_switch_rate(rv_nom_hist, bt_grid, cfg.switch_segment_ttis, cfg.tti_duration_ms, w),
-        "ms_per_tti": t_sched_total / max(T, 1),
+        "aoi_mean_ms": float(np.mean(aoi_hist[w:])),
+        "aoi_p95_ms": float(np.percentile(aoi_hist[w:], 95)),
+        "q_high": q_high,
+        "q_med": q_med,
+        "q_low": q_low,
+        "outage_high_pct": outage_high_pct,
+        "weighted_qoe": weighted_qoe,
+        "conformal_coverage_pct": conformal_cov_pct,
+        "trust_score_mean": trust_score_mean,
+        "outer_ms_per_tti": float(np.mean(outer_ms_arr[w:])) if T > w else float(np.mean(outer_ms_arr)),
+        "inner_ms_per_tti": float(np.mean(inner_ms_arr[w:])) if T > w else float(np.mean(inner_ms_arr)),
+        "p99_ms_per_tti": float(np.percentile(per_tti_ms[w:], 99)) if T > w else float(np.percentile(per_tti_ms, 99)),
+        "ms_per_tti": float(np.mean(per_tti_ms[w:])) if T > w else t_sched_total / max(T, 1),
     }

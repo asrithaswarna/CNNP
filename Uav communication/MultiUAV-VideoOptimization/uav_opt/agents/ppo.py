@@ -10,13 +10,18 @@ import pandas as pd
 import torch
 from torch import nn
 
-from uav_opt.agents.predictor import effective_cqi_forecast, predict_cqi_sequence, predict_cqi_with_uncertainty
+from uav_opt.agents.predictor import (
+    calibrate_episode_forecasts,
+    effective_cqi_forecast,
+    predict_cqi_sequence,
+    predict_cqi_with_uncertainty,
+)
 from uav_opt.channel_a2g import ChannelEpisode, LAWNChannelSimulator
 from uav_opt.config import SimConfig, set_global_seed
 from uav_opt.inner_c3 import inner_layer_bitrate_aware
 from uav_opt.link import OLLAController
 from uav_opt.metrics import jain_fairness_index
-from uav_opt.video import compute_video_quality
+from uav_opt.video import compute_video_quality, content_priority_multiplier
 
 
 # Per-UAV state layout: CQI, trend, predicted CQI, R_bar, RB share,
@@ -39,6 +44,25 @@ def state_feat_dim(cfg: SimConfig) -> int:
 def visible_profiles(ep: ChannelEpisode, t: int, cfg: SimConfig) -> Tuple[np.ndarray, np.ndarray]:
     """(theta, beta) the scheduler may use at TTI t. Quality is always scored with `ep.true_profiles()` (C4)."""
     return ep.visible_profiles(t, cfg.content_aware, cfg.theta_base, cfg.beta_base, cfg.content_report_delay_ttis)
+
+
+def learned_priority_weights(
+    r_bar: np.ndarray, alphas: np.ndarray, priority: np.ndarray,
+    theta: np.ndarray, beta: np.ndarray, cfg: SimConfig,
+) -> np.ndarray:
+    """Combine learned priorities with the visible content quality deficit."""
+    gain = cfg.quality_priority_gain if cfg.content_aware else 0.0
+    content = content_priority_multiplier(
+        r_bar, theta, beta, cfg.theta_base, cfg.min_quality_threshold, gain,
+        mission_priority=cfg.content_mission_priority and cfg.content_aware,
+        mission_weights=(cfg.mission_weight_low, cfg.mission_weight_med, cfg.mission_weight_high),
+    )
+    # Center the rate before applying per-UAV exponent adjustments. This keeps
+    # relative priorities unchanged if the rate unit is changed. Scalar alpha
+    # retains the same ordering as the original power-law rule.
+    rate = np.maximum(np.asarray(r_bar, dtype=float), 1e-9)
+    center = float(np.exp(np.mean(np.log(rate))))
+    return (1.0 / rate) * np.exp(-(alphas - 1.0) * np.log(rate / center)) * priority * content
 
 
 class RichStateTracker:
@@ -181,6 +205,27 @@ def shaped_reward(
     return r_vec, outage_k, shortfall
 
 
+def lyapunov_priority_weights(
+    r_bar_prev: np.ndarray,
+    theta_vis: np.ndarray,
+    z_out: np.ndarray,
+    aoi: np.ndarray,
+    cfg: SimConfig,
+    use_content: bool = True,
+) -> np.ndarray:
+    """Analytical Marginal-Utility + Lyapunov Virtual-Queue + AoI priority weights (C1, ~0.005 ms/TTI).
+
+    Combines exact log-utility gradient (theta_k / R_bar_k) with Lyapunov drift-plus-penalty
+    weights for per-UAV outage debt `z_out` and Age-of-Information `aoi`.
+    """
+    w = r_bar_prev ** (-1.0)
+    if use_content:
+        w = w * (theta_vis / cfg.theta_base)
+    if cfg.lyap_outage_weight > 0.0 or cfg.lyap_aoi_weight > 0.0:
+        w = w * (1.0 + cfg.lyap_outage_weight * z_out + cfg.lyap_aoi_weight * aoi)
+    return w
+
+
 def update_duals(
     cfg: SimConfig,
     lambda_outage: float,
@@ -260,7 +305,10 @@ class AttentionActorCritic(nn.Module):
             nn.Linear(32, 2 if self.priority_gain > 0.0 else 1),
         )
         nn.init.zeros_(self.log_std_head[-1].weight)
-        nn.init.constant_(self.log_std_head[-1].bias, -0.8)
+        nn.init.constant_(self.log_std_head[-1].bias, -1.6)
+        # Begin at proportional fairness and learn bounded deviations from it.
+        nn.init.zeros_(self.actor_head[-1].weight)
+        nn.init.zeros_(self.actor_head[-1].bias)
         if self.priority_gain > 0.0:
             nn.init.zeros_(self.actor_head[-1].weight[1])
             nn.init.zeros_(self.actor_head[-1].bias[1])
@@ -282,6 +330,13 @@ class AttentionActorCritic(nn.Module):
         feat = torch.cat([h, ctx], dim=-1)
         raw_mu = self.actor_head(feat)
         raw_log_std = self.log_std_head(feat)
+        if self.priority_gain > 0.0 and not self.scalar_alpha:
+            # Start from a bounded fairness prior. The actor learns corrections
+            # to the prior, and the same transformation is used in PPO updates.
+            rate = torch.clamp(state[..., 3], min=1e-4)
+            log_rate = torch.log(rate)
+            prior = 0.5 * torch.tanh(log_rate.mean(dim=1, keepdim=True) - log_rate)
+            raw_mu = torch.stack((raw_mu[..., 0] + prior, raw_mu[..., 1]), dim=-1)
         if self.priority_gain <= 0.0:
             raw_mu = raw_mu.squeeze(-1)
             raw_log_std = raw_log_std.squeeze(-1)
@@ -373,6 +428,12 @@ class AttentionPPOAgent:
                 else:
                     alphas = (self.cfg.ppo_alpha_max * torch.sigmoid(raw_mu)).squeeze(0).numpy()
                     prio = np.ones_like(alphas)
+                retention = float(getattr(self.cfg, "ppo_per_uav_retention", 1.0))
+                if not 0.0 <= retention <= 1.0:
+                    raise ValueError("ppo_per_uav_retention must be in [0, 1]")
+                if retention != 1.0:
+                    alphas = alphas.mean() + retention * (alphas - alphas.mean())
+                    prio = np.maximum(prio, 1e-8) ** retention
                 zeros = np.zeros_like(alphas)
                 return alphas, prio, raw_mu.squeeze(0).numpy(), zeros, val.squeeze(0).numpy()
             dist = torch.distributions.Normal(raw_mu, std)
@@ -402,9 +463,11 @@ class AttentionPPOAgent:
         gae = np.zeros(K, dtype=np.float32)
         v_boot = np.zeros(K, dtype=np.float32) if last_val is None else last_val.astype(np.float32)
         for i in reversed(range(T_ep)):
+            duration = int(trajectory[i].get("duration", 1))
+            discount = self.cfg.ppo_gamma ** duration
             next_v = values[i + 1] if i + 1 < T_ep else v_boot
-            delta = rewards[i] + self.cfg.ppo_gamma * next_v - values[i]
-            gae = delta + self.cfg.ppo_gamma * self.cfg.ppo_gae_lambda * gae
+            delta = rewards[i] + discount * next_v - values[i]
+            gae = delta + discount * self.cfg.ppo_gae_lambda * gae
             advantages[i] = gae
         returns = advantages + values
         advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
@@ -467,6 +530,8 @@ def train_attention_ppo(
         if predictor is not None and cfg.use_predictor:
             _pred_h, _pred_u = predict_cqi_with_uncertainty(predictor, ep, cfg.lstm_history)
             pred_cqi, pred_std = effective_cqi_forecast(_pred_h, _pred_u, cfg.predictor_multistep_blend)
+            if cfg.conformal_enabled:
+                pred_std, _, _, _ = calibrate_episode_forecasts(pred_cqi, pred_std, ep, cfg)
         else:
             pred_cqi = np.mean(ep.cqi_obs, axis=2)
             pred_std = None
@@ -483,6 +548,9 @@ def train_attention_ppo(
         )
 
         rich = RichStateTracker(cfg, K, N, bitrates) if cfg.ppo_rich_state else None
+        outer_L = max(1, int(cfg.outer_interval))
+        cached_alphas = np.ones(K, dtype=float)
+        cached_prio = np.ones(K, dtype=float)
         trajectory: List[Dict[str, Any]] = []
         ep_reward = 0.0
         ep_alphas = []
@@ -497,16 +565,19 @@ def train_attention_ppo(
             pred_std_in = pred_std[t] if (pred_std is not None and cfg.use_predictor and cfg.predictor_in_weights) else None
             th_v, bt_v = visible_profiles(ep, t, cfg)
             th_true, bt_true = ep.true_at(t)
-            state_t = agent.build_uav_state(
-                ep, t, pred_cqi[t], r_bar_prev, last_rb_share, N,
-                obs_mean_t=obs_m_all[t], obs_mean_prev=obs_m_all[t - 1] if t > 0 else None,
-                theta_vis=th_v, beta_vis=bt_v,
-                extra=rich.features(th_v, r_bar_prev) if rich is not None else None,
-            )
-            alphas, prio_mult, raw_act, log_p, val = agent.act_with_priority(state_t, deterministic=False)
+            is_outer = (t % outer_L == 0)
+            if is_outer:
+                state_t = agent.build_uav_state(
+                    ep, t, pred_cqi[t], r_bar_prev, last_rb_share, N,
+                    obs_mean_t=obs_m_all[t], obs_mean_prev=obs_m_all[t - 1] if t > 0 else None,
+                    theta_vis=th_v, beta_vis=bt_v,
+                    extra=rich.features(th_v, r_bar_prev) if rich is not None else None,
+                )
+                cached_alphas, cached_prio, raw_act, log_p, val = agent.act_with_priority(state_t, deterministic=False)
+            alphas, prio_mult = cached_alphas, cached_prio
             ep_alphas.append(alphas)
 
-            weights = (r_bar_prev ** (-alphas)) * prio_mult * (th_v / cfg.theta_base)
+            weights = learned_priority_weights(r_bar_prev, alphas, prio_mult, th_v, bt_v, cfg)
             x_tk, _, R_mcs_t, R_v, bler = inner_layer_bitrate_aware(
                 ep.cqi_obs[t],
                 weights,
@@ -560,26 +631,24 @@ def train_attention_ppo(
             ep_ref_outages.append(float(np.mean(R_v_ref <= 0.0)))
             ep_shortfalls.append(float(np.mean(shortfall)))
             ep_reward += float(np.mean(r_vec))
-            trajectory.append(
-                {
-                    "state": state_t,
-                    "action": raw_act,
-                    "log_prob": log_p,
-                    "value": val,
-                    "reward": r_vec,
-                }
-            )
+            if is_outer:
+                trajectory.append(
+                    {
+                        "state": state_t,
+                        "action": raw_act,
+                        "log_prob": log_p,
+                        "value": val,
+                        "reward": r_vec.copy(),
+                        "duration": 1,
+                    }
+                )
+            elif trajectory:
+                duration = trajectory[-1]["duration"]
+                trajectory[-1]["reward"] += (cfg.ppo_gamma ** duration) * r_vec
+                trajectory[-1]["duration"] = duration + 1
 
-        r_bar_end = np.maximum(np.mean(R_v_hist[max(0, T - cfg.window_size_t0) :], axis=0), cfg.rbar_floor)
-        th_e, bt_e = visible_profiles(ep, T - 1, cfg)
-        state_end = agent.build_uav_state(
-            ep, T - 1, pred_cqi[T - 1], r_bar_end, last_rb_share, N,
-            obs_mean_t=obs_m_all[T - 1], obs_mean_prev=obs_m_all[T - 2] if T > 1 else None,
-            theta_vis=th_e, beta_vis=bt_e,
-            extra=rich.features(th_e, r_bar_end) if rich is not None else None,
-        )
-        _, _, _, last_val = agent.act(state_end, deterministic=True)
-        p_loss, v_loss = agent.update(trajectory, last_val=last_val)
+        # Each generated episode is terminal. Do not bootstrap from its last state.
+        p_loss, v_loss = agent.update(trajectory)
         # C4: projected dual ascent on the outage and minimum-quality multipliers (up above target, down below)
         mean_ep_outage = float(np.mean(ep_outages))
         mean_shortfall = float(np.mean(ep_shortfalls)) if ep_shortfalls else 0.0

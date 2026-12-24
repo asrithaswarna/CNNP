@@ -22,12 +22,17 @@ from uav_opt.agents.ppo import (
     AttentionPPOAgent,
     PFRepairReference,
     RichStateTracker,
+    learned_priority_weights,
     shaped_reward,
     state_feat_dim,
     update_duals,
     visible_profiles,
 )
-from uav_opt.agents.predictor import predict_cqi_sequence
+from uav_opt.agents.predictor import (
+    calibrate_episode_forecasts,
+    effective_cqi_forecast,
+    predict_cqi_with_uncertainty,
+)
 from uav_opt.channel_a2g import LAWNChannelSimulator
 from uav_opt.config import SimConfig, set_global_seed
 from uav_opt.inner_c3 import inner_layer_bitrate_aware
@@ -317,11 +322,14 @@ def train_offpolicy_agent(
         k_dr = int(rng.choice(DR_K_CHOICES))
         n_dr = int(rng.choice(DR_N_CHOICES))
         ep = sim.generate(K=k_dr, N=n_dr, T=cfg.ppo_episode_steps, seed=seed + 7000 + ep_idx)
-        pred_cqi = (
-            predict_cqi_sequence(predictor, ep, cfg.lstm_history)
-            if (predictor is not None and cfg.use_predictor)
-            else np.mean(ep.cqi_obs, axis=2)
-        )
+        if predictor is not None and cfg.use_predictor:
+            _pred_h, _pred_u = predict_cqi_with_uncertainty(predictor, ep, cfg.lstm_history)
+            pred_cqi, pred_std = effective_cqi_forecast(_pred_h, _pred_u, cfg.predictor_multistep_blend)
+            if cfg.conformal_enabled:
+                pred_std, _, _, _ = calibrate_episode_forecasts(pred_cqi, pred_std, ep, cfg)
+        else:
+            pred_cqi = np.mean(ep.cqi_obs, axis=2)
+            pred_std = None
         obs_m_all = np.mean(ep.cqi_obs, axis=2) / 15.0
         T, K, N = ep.cqi_obs.shape
         R_v_hist = np.zeros((T, K), dtype=float)
@@ -330,6 +338,8 @@ def train_offpolicy_agent(
         olla = OLLAController(K, target_bler=cfg.olla_target_bler, step_up=cfg.olla_step_up) if cfg.olla_enabled else None
 
         rich = RichStateTracker(cfg, K, N, bitrates) if cfg.ppo_rich_state else None
+        outer_L = max(1, int(cfg.outer_interval))
+        cached_alphas = np.ones(K, dtype=float)
         ep_reward = 0.0
         ep_alphas: List[np.ndarray] = []
         ep_outages: List[float] = []
@@ -342,20 +352,35 @@ def train_offpolicy_agent(
             theta_vis=th0, beta_vis=bt0,
             extra=rich.features(th0, np.full(K, 0.5)) if rich is not None else None,
         )
+        s_outer = s
+        r_acc = np.zeros(K, dtype=np.float32)
         for t in range(T):
-            alphas, _, _, _ = agent.act(s, deterministic=False)
+            is_outer = (t % outer_L == 0)
+            if is_outer:
+                cached_alphas, _, _, _ = agent.act(s, deterministic=False)
+                s_outer = s
+                r_acc = np.zeros(K, dtype=np.float32)
+            alphas = cached_alphas
             ep_alphas.append(alphas)
             st = max(0, t - cfg.window_size_t0)
             r_bar_prev = np.full(K, 0.5, dtype=float) if t == 0 else np.maximum(np.mean(R_v_hist[st:t], axis=0), cfg.rbar_floor)
             th_v, bt_v = visible_profiles(ep, t, cfg)
             th_true, bt_true = ep.true_at(t)
-            weights = (r_bar_prev ** (-alphas)) * (th_v / cfg.theta_base)
+            weights = learned_priority_weights(r_bar_prev, alphas, np.ones_like(alphas), th_v, bt_v, cfg)
             pred_in = pred_cqi[t] if (predictor is not None and cfg.use_predictor and cfg.predictor_in_weights) else None
+            pred_std_in = pred_std[t] if (pred_std is not None and cfg.use_predictor and cfg.predictor_in_weights) else None
             x_tk, _, R_mcs_t, R_v, bler = inner_layer_bitrate_aware(
                 ep.cqi_obs[t], weights, ep.distances_2d[t], th_v, bt_v,
                 R_v_hist, t, bitrates, rb_bandwidth_mhz=cfg.rb_bandwidth_mhz,
                 window_size=cfg.window_size_t0, var_penalty=cfg.var_penalty,
-                distance_boost=cfg.distance_boost, pred_cqi_mean=pred_in,
+                distance_boost=cfg.distance_boost,
+                pred_cqi_mean=pred_in,
+                pred_cqi_std=pred_std_in,
+                pred_uncertainty_k=cfg.predictor_uncertainty_k,
+                pred_up_gain=cfg.predictor_up_gain,
+                pred_down_gain=cfg.predictor_down_gain,
+                content_marginal_c3=cfg.content_marginal_c3,
+                min_quality_threshold=cfg.min_quality_threshold,
                 cqi_true_t=ep.cqi_true[t], enable_repair=cfg.enable_repair, seed_rr_frac=cfg.rr_seed_frac, rb_cap_factor=cfg.rb_cap_factor, cqi_backoff=cfg.cqi_backoff,
                 obs_mean_cqi=obs_m_all[t] * 15.0, bler_steepness=cfg.bler_steepness,
                 uplink_power_cap=cfg.uplink_power_cap, power_ref_rbs=cfg.power_ref_rbs,
@@ -376,6 +401,7 @@ def train_offpolicy_agent(
                 cfg, Q_tk, Q_tk_ref, R_v, R_v_ref, agent.lambda_outage, agent.lambda_quality
             )
             r_vec = r_vec.astype(np.float32)
+            r_acc = r_acc + r_vec
             ep_reward += float(np.mean(r_vec))
             ep_outages.append(float(np.mean(outage_k)))
             ep_ref_outages.append(float(np.mean(R_v_ref <= 0.0)))
@@ -390,8 +416,8 @@ def train_offpolicy_agent(
                 theta_vis=th_n, beta_vis=bt_n,
                 extra=rich.features(th_n, r_bar_next) if rich is not None else None,
             )
-            agent.store(s, alphas.astype(np.float32), r_vec, sn, t == T - 1)
-            if t % 4 == 0:
+            if ((t + 1) % outer_L == 0) or (t == T - 1):
+                agent.store(s_outer, cached_alphas.astype(np.float32), r_acc, sn, t == T - 1)
                 loss = agent.update_step()
                 if loss is not None:
                     c_losses.append(loss)

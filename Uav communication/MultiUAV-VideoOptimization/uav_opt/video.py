@@ -96,3 +96,29 @@ def compute_video_quality(
         bt_pos = bt[pos] if isinstance(bt, np.ndarray) else bt
         Q_tk[pos] = np.maximum(th_pos * np.log10(bt_pos * R_bar_k[pos]), 0.0)
     return Q_tk, float(np.sum(Q_tk)), R_bar_k
+
+
+def content_priority_multiplier(
+    r_bar: np.ndarray,
+    theta: np.ndarray,
+    beta: np.ndarray,
+    theta_base: float,
+    quality_target: float,
+    deficit_gain: float,
+    mission_priority: bool = False,
+    mission_weights: Tuple[float, float, float] = (0.7, 1.0, 2.0),
+) -> np.ndarray:
+    """Weight visible content by utility slope and its estimated quality deficit.
+
+    The deficit is computed from the previous bitrate window, so it is available
+    before allocation. A zero gain recovers the original theta-only weight.
+    """
+    rate = np.maximum(np.asarray(r_bar, dtype=float), 0.0)
+    quality = np.maximum(theta * np.log10(np.maximum(beta * rate, 1e-12)), 0.0)
+    deficit = np.clip((quality_target - quality) / max(quality_target, 1e-9), 0.0, 1.0)
+    weights = (theta / theta_base) * (1.0 + max(deficit_gain, 0.0) * deficit)
+    if mission_priority:
+        # Match the class thresholds and weights used by weighted_qoe.
+        low, medium, high = mission_weights
+        weights = weights * np.where(theta > 1.05, high, np.where(theta < 0.90, low, medium))
+    return weights

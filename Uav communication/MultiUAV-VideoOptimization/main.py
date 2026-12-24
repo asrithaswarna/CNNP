@@ -64,7 +64,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--rl-algo", choices=("ppo", "sac", "td3", "ddpg"), default="ppo", help="C1 continuous-alpha RL algorithm.")
     parser.add_argument("--no-attention", action="store_true", help="C1 ablation: disable self-attention (plain MLP).")
     parser.add_argument("--scalar-alpha", action="store_true", help="C1 baseline: scalar alpha_t instead of per-UAV.")
-    parser.add_argument("--predictor-type", choices=("lstm", "transformer"), default="lstm", help="C2 predictor architecture.")
+    parser.add_argument("--predictor-type", choices=("gru", "ridge", "lstm", "transformer"), default="lstm", help="C2 predictor architecture.")
+    parser.add_argument("--outer-interval", type=int, default=5, help="C1 two-timescale outer control interval L (TTIs).")
+    parser.add_argument("--no-conformal", action="store_true", help="C2 ablation: disable online Adaptive Conformal Inference (ACI) wrapper.")
     parser.add_argument("--no-predictor", action="store_true", help="C2 ablation: disable channel predictor.")
     parser.add_argument("--no-repair", action="store_true", help="C3 ablation: disable bitrate-aware repair.")
     parser.add_argument("--rbg-size", type=int, default=1, help="C3 contiguous RB-group size.")
@@ -176,6 +178,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         use_attention=not args.no_attention,
         ppo_scalar_alpha=args.scalar_alpha,
         predictor_type=args.predictor_type,
+        outer_interval=max(1, args.outer_interval),
+        conformal_enabled=not args.no_conformal,
         use_predictor=not args.no_predictor,
         enable_repair=not args.no_repair,
         rbg_size=args.rbg_size,

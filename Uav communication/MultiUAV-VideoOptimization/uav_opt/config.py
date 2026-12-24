@@ -116,21 +116,33 @@ class SimConfig:
     ppo_outage_penalty: float = 0.2        # Initial Lagrangian outage penalty weight (1.25 over-penalised outage)
     ppo_fairness_bonus: float = 0.2        # Jain's fairness reward weight
     ppo_rich_state: bool = True            # C1: add gap-to-next-level / RBs-needed / outage / waste / marginal-gain / shortfall features
-    ppo_credit: str = "fleet"              # C1 reward credit: "fleet" (shared gain, original), "own", or "mixed"
+    ppo_credit: str = "mixed"              # C1 reward credit: "fleet", "own", or "mixed" (better per-UAV learning signal)
+    ppo_per_uav_retention: float = 1.0    # Inference residual around the fleet mean alpha
     ppo_priority_gain: float = 0.5         # C1 bounded per-UAV priority exponent adjustment beta_{t,k} in [-gain, +gain] (0 = off)
     ppo_ref_mode: str = "pf"               # C1 reward baseline: "pf" (PF+C3) or "rr" (RR+C3)
+    outer_interval: int = 5                # C1 two-timescale execution: run outer neural policy every L TTIs (O-RAN Near-RT/dApp split)
+    lyap_outage_weight: float = 0.05       # C1 Lyapunov outage virtual-queue weight (used by Lyapunov-MU controller & optional RL shaping)
+    lyap_aoi_weight: float = 0.05          # C1 Lyapunov AoI freshness weight
+    lyap_target_outage: float = 0.15       # C1 target outage rate for Lyapunov virtual queue drift
 
     # --- C2: Channel Predictor Switch ---
     use_predictor: bool = True             # C2 on/off switch
-    predictor_type: str = "lstm"           # "lstm" or "transformer"
+    predictor_type: str = "lstm"           # "gru", "ridge", "lstm", or "transformer"
     predictor_horizon: int = 3             # P: future TTIs predicted from the last H reports
     predictor_in_weights: bool = True      # Feed predictions into inner-layer weights
     predictor_train_diverse: bool = True   # C2: train across speeds / altitudes / CQI delays / noise levels (False = single default condition)
-    predictor_train_episodes: int = 0      # C2 training episodes (0 = legacy: 1 or 4 depending on lstm_epochs)
+    predictor_train_episodes: int = 0      # C2 training episodes (0 = auto: 12 for gru/ridge diverse, else 4)
+    predictor_mae_calibration: bool = False  # Experimental: MAE gain and uncertainty calibration
+    predictor_guarded_calibration: bool = False  # Validate forecast gain on a separate episode
     predictor_uncertainty_k: float = 0.5   # C2 conservative uncertainty margin on upward CQI corrections (0 = off)
     predictor_up_gain: float = 0.30        # C2 upward CQI correction scale (conservative to avoid BLER spikes)
-    predictor_down_gain: float = 0.80      # C2 downward CQI correction scale (proactive fade protection)
+    predictor_down_gain: float = 0.85      # C2 downward CQI correction scale (proactive fade protection)
     predictor_multistep_blend: float = 0.25 # C2 blend of h=1..P-1 future trend into planning forecast
+    conformal_enabled: bool = True         # C2 online Adaptive Conformal Inference (ACI) safety margin wrapper
+    conformal_target_miscoverage: float = 0.15  # C2 target overshoot miscoverage rate (1 - coverage = 0.15 -> 85% safe)
+    conformal_lr: float = 0.02             # C2 ACI step size for online quantile adaptation
+    conformal_window: int = 40             # C2 sliding calibration window (TTIs)
+    trust_threshold: float = 3.0           # C2 prediction-residual anomaly threshold (CQI units) for trust scoring
 
     # --- C3: Bitrate-Aware Inner Layer Hyperparameters ---
     enable_repair: bool = True             # C3 repair on/off switch
@@ -140,11 +152,18 @@ class SimConfig:
     distance_boost: float = 0.30           # Mild edge compensation factor
     content_marginal_c3: bool = True       # C4: use marginal quality gain (theta / r_bar) & Q_min shortfall in C3 priority/swap
 
-    # --- C4: Outage / Minimum-Quality Lagrangian Constraint ---
+    # --- C4: Outage / Minimum-Quality Lagrangian Constraint & Mission QoE ---
     outage_target: float = 0.10            # Target fleet outage ratio
     lagrangian_lr: float = 0.05            # Online dual ascent step size (lambda_outage and lambda_quality)
     shortfall_target: float = 0.02         # Tolerated mean per-UAV shortfall below Q_min (dual ascent set point)
-    min_quality_threshold: float = 0.5     # Minimum quality threshold Q_min per UAV
+    min_quality_threshold: float = 2.0     # Minimum sliding-window quality target per UAV
+    quality_priority_gain: float = 0.75    # C4 boost for visible quality below Q_min
+    content_mission_priority: bool = False  # Experimental: weight by reported content class
+    mission_weight_high: float = 2.0       # C4 task-importance weight for High-complexity / critical UAVs
+    mission_weight_med: float = 1.0        # C4 task-importance weight for Medium-complexity UAVs
+    mission_weight_low: float = 0.7        # C4 task-importance weight for Low-complexity UAVs
+    aoi_max_ms: float = 10.0               # C4 reference AoI ceiling for normalized freshness reporting
+    hysteresis_up_ttis: int = 1            # C4 asymmetric step-up hysteresis (1 = off; >1 requires H consecutive TTIs before stepping up)
 
     # --- C5: Link Adaptation (EESM + OLLA) ---
     eesm_mcs: bool = True                  # EESM effective-SINR MCS selection

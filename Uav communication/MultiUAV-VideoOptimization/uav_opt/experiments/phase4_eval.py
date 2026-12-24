@@ -118,39 +118,32 @@ def _summarize_runs(rows: List[Dict[str, Any]], group_cols: List[str]) -> pd.Dat
 def _summarize_training_runs(rows: List[Dict[str, Any]], group_cols: List[str]) -> pd.DataFrame:
     """Average channel seeds within each independently trained policy first.
 
-    Confidence intervals then use training runs as the independent units,
-    avoiding treating repeated channel evaluations of one policy as independent.
+    Reports BOTH:
+      - `ci95_quality`: 95% CI across independent training runs (0.0 for deterministic baselines).
+      - `ci95_channel`: 95% CI across paired channel seeds (non-zero for deterministic baselines).
     """
     df = pd.DataFrame(rows)
     if df.empty:
         return df
     metric_cols = [
-        "mean_quality", "jain_fi", "p5_quality", "outage_pct", "sum_mcs_mbps",
-        "sum_video_mbps", "spec_eff_pct", "waste_mbps", "q_std", "bler_pct",
-        "p95_latency_ms", "switches_per_sec", "ms_per_tti",
+        c for c in (
+            "mean_quality", "jain_fi", "p5_quality", "outage_pct", "sum_mcs_mbps",
+            "sum_video_mbps", "spec_eff_pct", "waste_mbps", "waste_selected_mbps",
+            "q_std", "bler_pct", "p95_latency_ms", "switches_per_sec", "switches_per_sec_seg",
+            "aoi_mean_ms", "aoi_p95_ms", "q_high", "q_low", "outage_high_pct", "weighted_qoe",
+            "conformal_coverage_pct", "outer_ms_per_tti", "inner_ms_per_tti", "p99_ms_per_tti", "ms_per_tti",
+        ) if c in df.columns
     ]
     per_train = df.groupby(group_cols + ["training_seed"], sort=False)[metric_cols].mean().reset_index()
-    out = (
-        per_train.groupby(group_cols, sort=False)
-        .agg(
-            mean_quality=("mean_quality", "mean"),
-            ci95_quality=("mean_quality", lambda x: _ci95(list(x))),
-            jain_fi=("jain_fi", "mean"),
-            p5_quality=("p5_quality", "mean"),
-            outage_pct=("outage_pct", "mean"),
-            sum_mcs_mbps=("sum_mcs_mbps", "mean"),
-            sum_video_mbps=("sum_video_mbps", "mean"),
-            spec_eff_pct=("spec_eff_pct", "mean"),
-            waste_mbps=("waste_mbps", "mean"),
-            q_std=("q_std", "mean"),
-            bler_pct=("bler_pct", "mean"),
-            p95_latency_ms=("p95_latency_ms", "mean"),
-            switches_per_sec=("switches_per_sec", "mean"),
-            ms_per_tti=("ms_per_tti", "mean"),
-            training_runs=("training_seed", "nunique"),
-        )
-        .reset_index()
-    )
+    agg_spec: Dict[str, Any] = {c: (c, "mean") for c in metric_cols}
+    agg_spec["ci95_quality"] = ("mean_quality", lambda x: _ci95(list(x)))
+    agg_spec["training_runs"] = ("training_seed", "nunique")
+    out = per_train.groupby(group_cols, sort=False).agg(**agg_spec).reset_index()
+    per_chan = df.groupby(group_cols + ["seed"], sort=False)[["mean_quality"]].mean().reset_index()
+    chan_ci = per_chan.groupby(group_cols, sort=False).agg(
+        ci95_channel=("mean_quality", lambda x: _ci95(list(x)))
+    ).reset_index()
+    out = out.merge(chan_ci, on=group_cols, how="left")
     return out
 
 
@@ -168,10 +161,22 @@ def _extract_row(res: Dict[str, Any], w: int, extra: Dict[str, Any]) -> Dict[str
             "sum_mcs_mbps": r_mcs,
             "sum_video_mbps": r_v,
             "waste_mbps": float(np.mean(res["waste_mbps"][w:])),
+            "waste_selected_mbps": float(np.mean(res.get("waste_selected_mbps", res["waste_mbps"])[w:])),
             "spec_eff_pct": (r_v / r_mcs * 100.0) if r_mcs > 0 else 0.0,
             "bler_pct": float(np.mean(res["bler_hist"][w:]) * 100.0),
             "p95_latency_ms": res["p95_latency_ms"],
             "switches_per_sec": res.get("switches_per_sec", 0.0),
+            "switches_per_sec_seg": res.get("switches_per_sec_seg", 0.0),
+            "aoi_mean_ms": res.get("aoi_mean_ms", 0.0),
+            "aoi_p95_ms": res.get("aoi_p95_ms", 0.0),
+            "q_high": res.get("q_high", 0.0),
+            "q_low": res.get("q_low", 0.0),
+            "outage_high_pct": res.get("outage_high_pct", 0.0),
+            "weighted_qoe": res.get("weighted_qoe", float(np.mean(res["Q_t"][w:]))),
+            "conformal_coverage_pct": res.get("conformal_coverage_pct", float("nan")),
+            "outer_ms_per_tti": res.get("outer_ms_per_tti", 0.0),
+            "inner_ms_per_tti": res.get("inner_ms_per_tti", res["ms_per_tti"]),
+            "p99_ms_per_tti": res.get("p99_ms_per_tti", res["ms_per_tti"]),
             "ms_per_tti": res["ms_per_tti"],
         }
     )
@@ -179,11 +184,13 @@ def _extract_row(res: Dict[str, Any], w: int, extra: Dict[str, Any]) -> Dict[str
 
 
 def _n_params(module: Any) -> int:
+    if hasattr(module, "num_params") and callable(module.num_params):
+        return int(module.num_params())
     return int(sum(p.numel() for p in module.parameters()))
 
 
 def _complexity_table(cfg: SimConfig, bank: Dict[str, Any], sim: LAWNChannelSimulator, T: int, w: int) -> pd.DataFrame:
-    """Parameters, decision-time and per-UAV signalling of each scheduler (K = cfg.num_uavs, one TTI).
+    """Parameters, warmed-up decision-time and per-UAV signalling of each scheduler (K = cfg.num_uavs).
 
     Signalling counts what the base station must send per TTI beyond the common CQI reports:
     the per-UAV priority exponent is computed at the base station, so it needs no extra uplink.
@@ -196,18 +203,24 @@ def _complexity_table(cfg: SimConfig, bank: Dict[str, Any], sim: LAWNChannelSimu
         ("Proportional Fair (PF)", "Proportional Fair (PF)", {}, 0, "none", "O(K N)"),
         ("Round Robin (RR)", "Round Robin (RR)", {}, 0, "none", "O(K N)"),
         ("PF + C3 Repair", "PF + C3 Repair", {}, 0, "none", "O(K N + K F B)"),
+        ("Lyapunov-MU + C2-ACI + C3", "Lyapunov-MU + C2-ACI + C3", {"predictor": bank["predictor"]},
+         _n_params(bank["predictor"]), "none", "O(K N + K F B)"),
         ("Base Paper (DQN)", "Base Paper (DQN)", {"dqn_agent": dqn}, _n_params(dqn.policy_net), "1 scalar alpha", "O(K N + H^2)"),
         ("DQN + C3 Repair", "Ablation: DQN + C3 Repair", {"dqn_agent": dqn}, _n_params(dqn.policy_net), "1 scalar alpha", "O(K N + K F B + H^2)"),
         ("Proposed (Attention-PPO)", "Proposed (C1-C5)", {"ppo_agent": bank["ppo"], "predictor": bank["predictor"]},
-         _n_params(bank["ppo"].net) + _n_params(bank["predictor"]), "K alphas", "O(K N + K F B + K^2 d)"),
+         _n_params(bank["ppo"].net) + _n_params(bank["predictor"]), "K alphas", f"O(K N + K F B + K^2 d / L), L={cfg.outer_interval}"),
         ("Scalar-Alpha PPO", "Proposed (C1-C5)", {"ppo_agent": bank["scalar"], "predictor": bank["predictor"]},
-         _n_params(bank["scalar"].net) + _n_params(bank["predictor"]), "1 scalar alpha", "O(K N + K F B + K^2 d)"),
+         _n_params(bank["scalar"].net) + _n_params(bank["predictor"]), "1 scalar alpha", f"O(K N + K F B + K d / L), L={cfg.outer_interval}"),
     )
     for label, mode, kw, n_par, sig, big_o in specs:
         res = evaluate_scheduler(ep, mode, cfg, **kw)
         rows.append({
             "scheduler": label, "K": K, "N": cfg.total_rbs, "parameters": n_par,
-            "ms_per_tti": float(res["ms_per_tti"]), "downlink_signalling": sig, "asymptotic_cost": big_o,
+            "outer_ms_per_tti": float(res.get("outer_ms_per_tti", 0.0)),
+            "inner_ms_per_tti": float(res.get("inner_ms_per_tti", res["ms_per_tti"])),
+            "ms_per_tti": float(res["ms_per_tti"]),
+            "p99_ms_per_tti": float(res.get("p99_ms_per_tti", res["ms_per_tti"])),
+            "downlink_signalling": sig, "asymptotic_cost": big_o,
         })
     return pd.DataFrame(rows)
 
@@ -385,6 +398,7 @@ def run_phase4_evaluation(
                 ("PF + C3 Repair", "PF + C3 Repair", {}),
                 ("RR + Filter (No Repair)", "RR + Filter (No Repair)", {}),
                 ("RR + C3 Repair", "RR + C3 Repair", {}),
+                ("Lyapunov-MU + C2-ACI + C3", "Lyapunov-MU + C2-ACI + C3", {"predictor": bank["predictor"]}),
                 (f"Best Fixed Alpha ({best_alpha:.2f})", "Best Fixed Alpha", {"fixed_alpha": best_alpha}),
                 ("Proposed (Attention-PPO)", "Proposed (C1-C5)", {"ppo_agent": bank["ppo"], "predictor": bank["predictor"]}),
                 ("Scalar-Alpha PPO", "Proposed (C1-C5)", {"ppo_agent": bank["scalar"], "predictor": bank["predictor"]}),
@@ -564,6 +578,10 @@ def run_phase4_evaluation(
             ("Proposed (Attention-PPO)", "PF + C3 Repair"),
             # Non-learning and alternative-learner comparisons a reviewer will ask for first
             ("Proposed (Attention-PPO)", "RR + C3 Repair"),
+            ("Lyapunov-MU + C2-ACI + C3", "PF + C3 Repair"),
+            ("Lyapunov-MU + C2-ACI + C3", "RR + C3 Repair"),
+            ("Lyapunov-MU + C2-ACI + C3", "Base Paper (DQN)"),
+            ("Lyapunov-MU + C2-ACI + C3", "Proposed (Attention-PPO)"),
             ("RR + C3 Repair", "PF + C3 Repair"),
             ("RR + C3 Repair", "DQN + C3 Repair"),
             ("Proposed (Attention-PPO)", "Scalar-Alpha PPO"),
